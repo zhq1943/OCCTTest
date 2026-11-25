@@ -14,14 +14,16 @@
 //       viewer.FitAll();
 //       viewer.Run();   // 进入消息循环，关闭窗口后返回
 //   }
-// 交互：左键旋转 / 右键或中键平移 / 滚轮缩放
+// 交互：左键单击选中 / 左键拖动旋转 / 右键或中键平移 / 滚轮缩放
 //       F 全图适配，R 重置视角，S 着色，W 线框，1/2/3/4 标准视图，Esc 退出
+// ImGui：右侧固定属性页，选中对象后高亮并实时刷新属性内容
 // ============================================================================
 
 #include <Windows.h>
 
 #include <AIS_DisplayMode.hxx>
 #include <AIS_InteractiveContext.hxx>
+#include <AIS_InteractiveObject.hxx>
 #include <AIS_Shape.hxx>
 #include <AIS_TextLabel.hxx>
 #include <TCollection_AsciiString.hxx>
@@ -35,6 +37,7 @@
 #include <V3d_Viewer.hxx>
 #include <WNT_Window.hxx>
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -47,17 +50,19 @@ public:
     // 创建窗口并初始化 OCCT 查看器（驱动 / 查看器 / 视图 / 上下文）
     bool Create(int width = 1280, int height = 800, const char* title = "OCCT Viewer");
 
-    // 显示模型（AIS_Shape），可指定颜色与显示模式（默认着色）
+    // 显示模型（AIS_Shape），可指定颜色与显示模式（默认着色）；name 用于属性页显示
     void DisplayShape(const TopoDS_Shape& shape);
     void DisplayShape(const TopoDS_Shape& shape, const Quantity_Color& color,
-                      AIS_DisplayMode mode = AIS_Shaded);
+                      AIS_DisplayMode mode = AIS_Shaded, const char* name = NULL);
     void DisplayShapes(const std::vector<TopoDS_Shape>& shapes);
     // 透明实体 + 虚线边框：面全透明不可见，仅以虚线绘制面边界
     void DisplayShapeDashed(const TopoDS_Shape& shape, const Quantity_Color& color,
-                            double transparency = 1.0, double lineWidth = 2.0);
+                            double transparency = 1.0, double lineWidth = 2.0,
+                            const char* name = NULL);
     // 显示 3D 文字标注（AIS_TextLabel：屏幕朝向、固定像素高度）
     void DisplayText(const gp_Pnt& position, const TCollection_AsciiString& text,
-                     const Quantity_Color& color, double height = 22.0);
+                     const Quantity_Color& color, double height = 22.0,
+                     const char* name = NULL);
 
     void RemoveAll();                                   // 清空已显示对象
     void FitAll();                                      // 全图适配并刷新
@@ -80,6 +85,17 @@ private:
     bool initOCCT();
     void destroy();
 
+    // ---- ImGui 覆盖层（属性页） ----
+    void initImGui();                               // 首次渲染时延迟初始化（需 GL 上下文就绪）
+    void shutdownImGui();
+    void renderFrame();                             // OCCT 渲染 + ImGui 绘制 + 交换缓冲
+    void drawPropertyPanel();                       // 右侧固定属性页
+    void pick(int x, int y);                        // 左键单击拾取（替换当前选择）
+    bool imguiWantsMouse() const;                   // ImGui 是否占用鼠标
+    bool imguiWantsKeyboard() const;                // ImGui 是否占用键盘
+    const char* objectName(const Handle(AIS_InteractiveObject)& obj) const;
+    Handle(AIS_InteractiveObject) currentSelected() const;
+
     static LRESULT CALLBACK wndProcThunk(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT onMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -101,10 +117,15 @@ private:
     Handle(WNT_Window)               m_ntWindow; // 渲染目标窗口封装
 
     std::vector<Handle(AIS_Shape)>   m_displayed;// 已显示的模型对象
+    std::map<const AIS_InteractiveObject*, std::string> m_names; // 对象名称（属性页显示）
 
-    bool m_lDown;                                // 左键按下（旋转）
+    bool m_imguiReady;                           // ImGui 是否已初始化
+    bool m_lDown;                                // 左键按下（旋转 / 单击选中）
     bool m_rDown;                                // 右键按下（平移）
     bool m_mDown;                                // 中键按下（平移）
+    bool m_dragging;                             // 左键按下后是否发生拖动（拖动则不触发选中）
+    int  m_downX;                                // 左键按下时的位置（判断点击/拖动）
+    int  m_downY;
     int  m_lastX;                                // 上一次鼠标位置
     int  m_lastY;
 };

@@ -15,6 +15,24 @@
 #include <TCollection_ExtendedString.hxx>
 #include <V3d_TypeOfOrientation.hxx>
 
+// 选中 / 预高亮样式
+#include <Prs3d_Drawer.hxx>
+// 属性页所需：包围盒与拓扑统计
+#include <Bnd_Box.hxx>
+#include <BRepBndLib.hxx>
+#include <TopAbs.hxx>
+#include <TopExp_Explorer.hxx>
+#include <OpenGl_Context.hxx>
+#include <AIS_SelectionScheme.hxx>
+
+// ImGui：平台后端 + OpenGL3 渲染后端（与 OCCT 共用同一个 GL 上下文）
+#include "imgui.h"
+#include "imgui_impl_win32.h"
+#include "imgui_impl_opengl3.h"
+
+// ImGui 平台后端的消息处理函数（官方头文件未直接声明，需按文档自行前置声明）
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
 #include <windowsx.h>   // GET_X_LPARAM / GET_Y_LPARAM
 
 namespace
@@ -25,9 +43,13 @@ namespace
 // ----------------------------------------------------------------------------
 COCCTViewer::COCCTViewer()
     : m_hWnd(NULL)
+    , m_imguiReady(false)
     , m_lDown(false)
     , m_rDown(false)
     , m_mDown(false)
+    , m_dragging(false)
+    , m_downX(0)
+    , m_downY(0)
     , m_lastX(0)
     , m_lastY(0)
 {
@@ -98,6 +120,8 @@ bool COCCTViewer::createWindow(int width, int height, const char* title)
 bool COCCTViewer::initOCCT()
 {
     m_driver = new OpenGl_GraphicDriver(m_display);     // Windows 下显示连接为空
+    // 由本类负责交换前后缓冲：OCCT 只渲染到后缓冲，ImGui 覆盖层绘制完成后统一 SwapBuffers
+    m_driver->SetBuffersNoSwap(Standard_True);
 
     m_viewer = new V3d_Viewer(m_driver);
     m_viewer->SetDefaultLights();                       // 默认灯光（头灯 + 环境光）
@@ -120,6 +144,14 @@ bool COCCTViewer::initOCCT()
 
     m_context = new AIS_InteractiveContext(m_viewer);
     m_context->SetDisplayMode(AIS_Shaded, Standard_False);  // 默认着色模式
+
+    // 选中高亮：金色；悬停预高亮：青色（均保持实体着色，突出显示）
+    Handle(Prs3d_Drawer) selStyle = m_context->SelectionStyle();
+    selStyle->SetColor(Quantity_Color(Quantity_NOC_GOLD));
+    m_context->SetSelectionStyle(selStyle);
+    Handle(Prs3d_Drawer) hovStyle = m_context->HighlightStyle();
+    hovStyle->SetColor(Quantity_Color(Quantity_NOC_CYAN1));
+    m_context->SetHighlightStyle(hovStyle);
     return true;
 }
 
@@ -127,11 +159,14 @@ bool COCCTViewer::initOCCT()
 // 释放视图与窗口资源（先于 HWND 销毁调用，断开 OCCT 与 HWND 的关联）
 void COCCTViewer::destroy()
 {
+    shutdownImGui();            // 需在 OCCT 视图/GL 上下文释放前销毁 ImGui 资源
+
     if (!m_view.IsNull())
     {
         m_view->Remove();       // 视图与窗口解绑
     }
     m_displayed.clear();
+    m_names.clear();
     m_context.Nullify();
     m_view.Nullify();
     m_viewer.Nullify();
@@ -155,7 +190,7 @@ void COCCTViewer::DisplayShape(const TopoDS_Shape& shape)
 
 // ----------------------------------------------------------------------------
 void COCCTViewer::DisplayShape(const TopoDS_Shape& shape, const Quantity_Color& color,
-                               AIS_DisplayMode mode)
+                               AIS_DisplayMode mode, const char* name)
 {
     if (shape.IsNull() || m_context.IsNull())
     {
@@ -168,13 +203,21 @@ void COCCTViewer::DisplayShape(const TopoDS_Shape& shape, const Quantity_Color& 
     aisShape->Attributes()->SetFaceBoundaryDraw(Standard_True); // 着色时描边，轮廓更清晰
     m_context->Display(aisShape, Standard_False);               // 延迟刷新，由 FitAll/Redraw 统一触发
     m_displayed.push_back(aisShape);
+
+    char autoName[64] = {};
+    if (name == NULL)
+    {
+        sprintf_s(autoName, u8"模型 #%d", static_cast<int>(m_displayed.size()));
+        name = autoName;
+    }
+    m_names[aisShape.get()] = name;
 }
 
 // ----------------------------------------------------------------------------
 // 透明实体 + 虚线边框：面设置为指定透明度（默认 1.0 即完全透明、不可见），
 // 仅保留面边界并以虚线绘制，用于显示"总 box"的外框
 void COCCTViewer::DisplayShapeDashed(const TopoDS_Shape& shape, const Quantity_Color& color,
-                                     double transparency, double lineWidth)
+                                     double transparency, double lineWidth, const char* name)
 {
     if (shape.IsNull() || m_context.IsNull())
     {
@@ -190,6 +233,14 @@ void COCCTViewer::DisplayShapeDashed(const TopoDS_Shape& shape, const Quantity_C
     aisShape->Attributes()->SetFaceBoundaryAspect(dashAspect);  // 面边界改为虚线
     m_context->Display(aisShape, Standard_False);
     m_displayed.push_back(aisShape);
+
+    char autoName[64] = {};
+    if (name == NULL)
+    {
+        sprintf_s(autoName, u8"虚线框 #%d", static_cast<int>(m_displayed.size()));
+        name = autoName;
+    }
+    m_names[aisShape.get()] = name;
 }
 
 // ----------------------------------------------------------------------------
@@ -214,7 +265,7 @@ void COCCTViewer::DisplayShapes(const std::vector<TopoDS_Shape>& shapes)
 // ----------------------------------------------------------------------------
 // 显示 3D 文字标注：AIS_TextLabel 以屏幕朝向渲染，锚点为模型坐标
 void COCCTViewer::DisplayText(const gp_Pnt& position, const TCollection_AsciiString& text,
-                              const Quantity_Color& color, double height)
+                              const Quantity_Color& color, double height, const char* name)
 {
     if (text.IsEmpty() || m_context.IsNull())
     {
@@ -230,6 +281,15 @@ void COCCTViewer::DisplayText(const gp_Pnt& position, const TCollection_AsciiStr
     // 放到 Topmost 图层（独立深度缓冲），文字始终绘制在模型之上，不会被 box 遮挡
     label->SetZLayer(Graphic3d_ZLayerId_Topmost);
     m_context->Display(label, Standard_False);
+
+    if (name != NULL)
+    {
+        m_names[label.get()] = name;
+    }
+    else
+    {
+        m_names[label.get()] = std::string(u8"标注 ") + text.ToCString();
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -241,6 +301,7 @@ void COCCTViewer::RemoveAll()
     }
     m_context->EraseAll(Standard_False);
     m_displayed.clear();
+    m_names.clear();
 }
 
 // ----------------------------------------------------------------------------
@@ -290,7 +351,8 @@ void COCCTViewer::SetOrientation(V3d_TypeOfOrientation orient)
 }
 
 // ----------------------------------------------------------------------------
-// 模态消息循环：窗口关闭后返回
+// 消息循环：PeekMessage 取消息后立即渲染一帧（OCCT 场景 + ImGui 属性页），
+// 空闲时等待消息或最多 10ms，既保证交互响应又避免空转占满 CPU
 int COCCTViewer::Run()
 {
     if (m_hWnd == NULL)
@@ -299,17 +361,30 @@ int COCCTViewer::Run()
     }
 
     MSG msg = {};
-    while (m_hWnd != NULL)
+    for (;;)
     {
-        const BOOL ret = GetMessageW(&msg, NULL, 0, 0);
-        if (ret <= 0)
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
         {
-            break;              // 0 = WM_QUIT，-1 = 错误
+            if (msg.message == WM_QUIT)
+            {
+                return static_cast<int>(msg.wParam);
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if (m_hWnd == NULL)
+            {
+                return static_cast<int>(msg.wParam);    // 窗口已销毁
+            }
         }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+
+        renderFrame();
+
+        if (m_hWnd == NULL)
+        {
+            return 0;
+        }
+        ::MsgWaitForMultipleObjectsEx(0, NULL, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
-    return static_cast<int>(msg.wParam);
 }
 
 // ----------------------------------------------------------------------------
@@ -325,19 +400,21 @@ LRESULT CALLBACK COCCTViewer::wndProcThunk(HWND hWnd, UINT msg, WPARAM wParam, L
 }
 
 // ----------------------------------------------------------------------------
-// 窗口消息处理
+// 窗口消息处理：ImGui 先接收输入；当 ImGui 占用鼠标/键盘时不再转给 OCCT 视图
 LRESULT COCCTViewer::onMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (m_imguiReady)
+    {
+        ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam);
+    }
+
     switch (msg)
     {
     case WM_PAINT:
     {
+        // 画面由 Run() 循环统一渲染，这里只需校验重绘区域，避免闪烁
         PAINTSTRUCT ps;
         BeginPaint(hWnd, &ps);
-        if (!m_view.IsNull())
-        {
-            m_view->Redraw();
-        }
         EndPaint(hWnd, &ps);
         return 0;
     }
@@ -349,14 +426,29 @@ LRESULT COCCTViewer::onMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
         return 0;
 
     case WM_LBUTTONDOWN:
+        if (imguiWantsMouse())
+        {
+            return 0;           // 点击落在 ImGui 面板上，交给 ImGui 处理
+        }
         SetCapture(hWnd);
         onLButtonDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         return 0;
     case WM_LBUTTONUP:
         ReleaseCapture();
-        onLButtonUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        if (!imguiWantsMouse())
+        {
+            onLButtonUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        }
+        else
+        {
+            m_lDown = false;
+        }
         return 0;
     case WM_RBUTTONDOWN:
+        if (imguiWantsMouse())
+        {
+            return 0;
+        }
         SetCapture(hWnd);
         m_rDown = true;
         m_lastX = GET_X_LPARAM(lParam);
@@ -367,6 +459,10 @@ LRESULT COCCTViewer::onMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
         m_rDown = false;
         return 0;
     case WM_MBUTTONDOWN:
+        if (imguiWantsMouse())
+        {
+            return 0;
+        }
         SetCapture(hWnd);
         m_mDown = true;
         m_lastX = GET_X_LPARAM(lParam);
@@ -380,14 +476,20 @@ LRESULT COCCTViewer::onMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
         onMouseMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), wParam);
         return 0;
     case WM_MOUSEWHEEL:
-        onMouseWheel(GET_WHEEL_DELTA_WPARAM(wParam));
+        if (!imguiWantsMouse())
+        {
+            onMouseWheel(GET_WHEEL_DELTA_WPARAM(wParam));
+        }
         return 0;
     case WM_KEYDOWN:
-        onKeyDown(wParam);
+        if (!imguiWantsKeyboard())
+        {
+            onKeyDown(wParam);
+        }
         return 0;
 
     case WM_CLOSE:
-        destroy();              // 先释放 OCCT 资源，内部再 DestroyWindow
+        destroy();              // 先释放 OCCT / ImGui 资源，内部再 DestroyWindow
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -400,6 +502,9 @@ LRESULT COCCTViewer::onMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
 void COCCTViewer::onLButtonDown(int x, int y)
 {
     m_lDown = true;
+    m_dragging = false;         // 尚未拖动：松开时若仍未拖动则视为单击选中
+    m_downX = x;
+    m_downY = y;
     m_lastX = x;
     m_lastY = y;
     if (!m_view.IsNull())
@@ -411,13 +516,19 @@ void COCCTViewer::onLButtonDown(int x, int y)
 // ----------------------------------------------------------------------------
 void COCCTViewer::onLButtonUp(int x, int y)
 {
+    const bool wasClick = m_lDown && !m_dragging;
     m_lDown = false;
     m_lastX = x;
     m_lastY = y;
+
+    if (wasClick)
+    {
+        pick(x, y);             // 左键单击：拾取并高亮，属性页下一帧自动刷新
+    }
 }
 
 // ----------------------------------------------------------------------------
-// 鼠标移动：左键旋转，右键 / 中键平移
+// 鼠标移动：左键旋转，右键 / 中键平移；空闲时做悬停预高亮
 void COCCTViewer::onMouseMove(int x, int y, WPARAM /*keys*/)
 {
     if (m_view.IsNull())
@@ -427,11 +538,23 @@ void COCCTViewer::onMouseMove(int x, int y, WPARAM /*keys*/)
 
     if (m_lDown)
     {
-        m_view->Rotation(x, y);
+        if (!m_dragging && (abs(x - m_downX) > 3 || abs(y - m_downY) > 3))
+        {
+            m_dragging = true;  // 超过阈值判定为拖动，不再触发选中
+        }
+        if (m_dragging)
+        {
+            m_view->Rotation(x, y);
+        }
     }
     else if (m_rDown || m_mDown)
     {
         m_view->Pan(x - m_lastX, m_lastY - y);
+    }
+    else if (!imguiWantsMouse() && !m_context.IsNull())
+    {
+        // 悬停预高亮（青色），便于确认将要选中的对象
+        m_context->MoveTo(x, y, m_view, Standard_False);
     }
 
     m_lastX = x;
@@ -500,4 +623,301 @@ void COCCTViewer::onSize()
         m_view->MustBeResized();
         m_view->Redraw();
     }
+}
+
+// ============================================================================
+// ImGui 覆盖层：与 OCCT 共用同一个 OpenGL 上下文
+//   - OCCT 驱动已设置 SetBuffersNoSwap(true)，Redraw 只画到后缓冲
+//   - 每帧顺序：OCCT 渲染 -> ImGui 绘制 -> SwapBuffers
+// ============================================================================
+
+namespace
+{
+    // 拓扑类型的中文名称（属性页显示）
+    const char* shapeTypeName(TopAbs_ShapeEnum theType)
+    {
+        switch (theType)
+        {
+        case TopAbs_COMPOUND:  return u8"COMPOUND（复合体）";
+        case TopAbs_COMPSOLID: return u8"COMPSOLID（复合实体）";
+        case TopAbs_SOLID:     return u8"SOLID（实体）";
+        case TopAbs_SHELL:     return u8"SHELL（壳）";
+        case TopAbs_FACE:      return u8"FACE（面）";
+        case TopAbs_WIRE:      return u8"WIRE（环）";
+        case TopAbs_EDGE:      return u8"EDGE（边）";
+        case TopAbs_VERTEX:    return u8"VERTEX（顶点）";
+        default:               return u8"SHAPE（形状）";
+        }
+    }
+
+    const float kPanelWidth = 320.0f;   // 属性页固定宽度
+}
+
+// ----------------------------------------------------------------------------
+// 首次渲染时初始化 ImGui（此时 OCCT 已创建 GL 上下文，可安全加载 GL 函数）
+void COCCTViewer::initImGui()
+{
+    if (m_imguiReady || m_hWnd == NULL || m_view.IsNull())
+    {
+        return;
+    }
+
+    Handle(OpenGl_Context) glCtx = m_driver->GetSharedContext();
+    if (glCtx.IsNull() || !glCtx->MakeCurrent())
+    {
+        return;                 // 上下文未就绪，下一帧再试
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = NULL;      // 不生成 imgui.ini
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+
+    // 中文字体：优先微软雅黑，缺失时回退内置字体
+    ImFontConfig fontCfg;
+    fontCfg.OversampleH = 2;
+    fontCfg.OversampleV = 2;
+    if (io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\msyh.ttc", 17.0f, &fontCfg,
+                                     io.Fonts->GetGlyphRangesChineseSimplifiedCommon()) == NULL)
+    {
+        io.Fonts->AddFontDefault();
+    }
+
+    ImGui::StyleColorsDark();
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding = 4.0f;
+    style.FrameRounding = 3.0f;
+    style.WindowBorderSize = 1.0f;
+
+    ImGui_ImplWin32_Init(m_hWnd);
+    ImGui_ImplOpenGL3_Init(NULL);   // 由后端按上下文版本自动选择 GLSL 版本
+
+    m_imguiReady = true;
+}
+
+// ----------------------------------------------------------------------------
+void COCCTViewer::shutdownImGui()
+{
+    if (!m_imguiReady)
+    {
+        return;
+    }
+
+    Handle(OpenGl_Context) glCtx = m_driver.IsNull() ? Handle(OpenGl_Context)()
+                                                     : m_driver->GetSharedContext();
+    if (!glCtx.IsNull())
+    {
+        glCtx->MakeCurrent();   // 释放 GL 资源前需绑定上下文
+    }
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplWin32_Shutdown();
+    ImGui::DestroyContext();
+    m_imguiReady = false;
+}
+
+// ----------------------------------------------------------------------------
+// 渲染一帧：OCCT 场景 + ImGui 属性页，最后统一交换前后缓冲
+void COCCTViewer::renderFrame()
+{
+    if (m_view.IsNull())
+    {
+        return;
+    }
+
+    m_view->Redraw();           // OCCT 渲染（SetBuffersNoSwap(true) 后不交换缓冲）
+    if (!m_imguiReady)
+    {
+        initImGui();
+        if (!m_imguiReady)
+        {
+            return;
+        }
+    }
+
+    Handle(OpenGl_Context) glCtx = m_driver->GetSharedContext();
+    if (glCtx.IsNull() || !glCtx->MakeCurrent())
+    {
+        return;
+    }
+
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
+    drawPropertyPanel();
+    ImGui::Render();
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+    glCtx->SwapBuffers();       // 统一提交：3D 场景 + 属性页一次显示
+}
+
+// ----------------------------------------------------------------------------
+// 左键单击拾取：命中则替换当前选择（OCCT 自动高亮），未命中则清空选择
+void COCCTViewer::pick(int x, int y)
+{
+    if (m_context.IsNull() || m_view.IsNull())
+    {
+        return;
+    }
+
+    m_context->MoveTo(x, y, m_view, Standard_False);
+    if (m_context->HasDetected())
+    {
+        m_context->SelectDetected(AIS_SelectionScheme_Replace);
+    }
+    else
+    {
+        m_context->ClearSelected(Standard_False);
+    }
+}
+
+// ----------------------------------------------------------------------------
+bool COCCTViewer::imguiWantsMouse() const
+{
+    return m_imguiReady && ImGui::GetIO().WantCaptureMouse;
+}
+
+// ----------------------------------------------------------------------------
+bool COCCTViewer::imguiWantsKeyboard() const
+{
+    return m_imguiReady && ImGui::GetIO().WantCaptureKeyboard;
+}
+
+// ----------------------------------------------------------------------------
+const char* COCCTViewer::objectName(const Handle(AIS_InteractiveObject)& obj) const
+{
+    if (obj.IsNull())
+    {
+        return u8"未命名对象";
+    }
+    std::map<const AIS_InteractiveObject*, std::string>::const_iterator it = m_names.find(obj.get());
+    if (it == m_names.end() || it->second.empty())
+    {
+        return u8"未命名对象";
+    }
+    return it->second.c_str();
+}
+
+// ----------------------------------------------------------------------------
+Handle(AIS_InteractiveObject) COCCTViewer::currentSelected() const
+{
+    if (m_context.IsNull())
+    {
+        return Handle(AIS_InteractiveObject)();
+    }
+    m_context->InitSelected();
+    if (!m_context->MoreSelected())
+    {
+        return Handle(AIS_InteractiveObject)();
+    }
+    return m_context->SelectedInteractive();
+}
+
+// ----------------------------------------------------------------------------
+// 右侧固定属性页：每帧读取当前选择，选中变化后内容自动刷新
+void COCCTViewer::drawPropertyPanel()
+{
+    if (m_context.IsNull())
+    {
+        return;
+    }
+
+    const ImGuiIO& io = ImGui::GetIO();
+    const float width = (io.DisplaySize.x > kPanelWidth * 1.5f) ? kPanelWidth : io.DisplaySize.x * 0.4f;
+
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - width - 12.0f, 12.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(width, io.DisplaySize.y - 24.0f), ImGuiCond_Always);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize
+                                 | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
+
+    if (!ImGui::Begin(u8"属性", NULL, flags))
+    {
+        ImGui::End();
+        return;
+    }
+
+    Handle(AIS_InteractiveObject) sel = currentSelected();
+    if (sel.IsNull())
+    {
+        ImGui::TextWrapped(u8"未选中对象。");
+        ImGui::Separator();
+        ImGui::TextWrapped(u8"操作提示：");
+        ImGui::BulletText(u8"左键单击模型：选中并高亮");
+        ImGui::BulletText(u8"左键拖动：旋转视图");
+        ImGui::BulletText(u8"右键 / 中键拖动：平移视图");
+        ImGui::BulletText(u8"滚轮：缩放视图");
+        ImGui::BulletText(u8"单击空白处：取消选中");
+        ImGui::End();
+        return;
+    }
+
+    // ---- 基本信息 ----
+    ImGui::Text(u8"名称：%s", objectName(sel));
+    ImGui::Text(u8"类型：%s", sel->DynamicType()->Name());
+
+    const int mode = sel->DisplayMode();
+    ImGui::Text(u8"显示模式：%s", mode == AIS_Shaded ? u8"着色" : u8"线框");
+
+    Quantity_Color color;
+    sel->Color(color);
+    ImGui::Text(u8"颜色：R %.3f  G %.3f  B %.3f",
+                static_cast<double>(color.Red()),
+                static_cast<double>(color.Green()),
+                static_cast<double>(color.Blue()));
+
+    const double transparency = sel->Transparency();
+    ImGui::Text(u8"透明度：%.2f", transparency);
+
+    ImGui::Text(u8"选中数量：%d", m_context->NbSelected());
+
+    ImGui::Separator();
+
+    // ---- 几何属性（仅 AIS_Shape 有拓扑形状）----
+    Handle(AIS_Shape) aisShape = Handle(AIS_Shape)::DownCast(sel);
+    if (!aisShape.IsNull() && !aisShape->Shape().IsNull())
+    {
+        const TopoDS_Shape& shape = aisShape->Shape();
+        ImGui::Text(u8"形状类型：%s", shapeTypeName(shape.ShapeType()));
+
+        Bnd_Box box;
+        BRepBndLib::Add(shape, box);
+        if (!box.IsVoid())
+        {
+            Standard_Real xmin = 0.0, ymin = 0.0, zmin = 0.0;
+            Standard_Real xmax = 0.0, ymax = 0.0, zmax = 0.0;
+            box.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+
+            if (ImGui::CollapsingHeader(u8"包围盒", ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                ImGui::Text(u8"最小点：%.3f, %.3f, %.3f",
+                            static_cast<double>(xmin), static_cast<double>(ymin), static_cast<double>(zmin));
+                ImGui::Text(u8"最大点：%.3f, %.3f, %.3f",
+                            static_cast<double>(xmax), static_cast<double>(ymax), static_cast<double>(zmax));
+                ImGui::Text(u8"尺寸：%.3f x %.3f x %.3f",
+                            static_cast<double>(xmax - xmin),
+                            static_cast<double>(ymax - ymin),
+                            static_cast<double>(zmax - zmin));
+            }
+        }
+
+        int nbSolids = 0, nbFaces = 0, nbEdges = 0, nbVerts = 0;
+        for (TopExp_Explorer it(shape, TopAbs_SOLID); it.More(); it.Next())  { ++nbSolids; }
+        for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next())   { ++nbFaces; }
+        for (TopExp_Explorer it(shape, TopAbs_EDGE); it.More(); it.Next())   { ++nbEdges; }
+        for (TopExp_Explorer it(shape, TopAbs_VERTEX); it.More(); it.Next()) { ++nbVerts; }
+
+        if (ImGui::CollapsingHeader(u8"拓扑统计", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::Text(u8"实体：%d", nbSolids);
+            ImGui::Text(u8"面：%d", nbFaces);
+            ImGui::Text(u8"边：%d", nbEdges);
+            ImGui::Text(u8"顶点：%d", nbVerts);
+        }
+    }
+    else
+    {
+        ImGui::TextWrapped(u8"该对象不是拓扑形状，无几何属性。");
+    }
+
+    ImGui::End();
 }

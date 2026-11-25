@@ -97,33 +97,38 @@ int main()
             // 包围盒平面交叉线：红色线框叠加显示
             for (size_t i = 0; i < boxCrossShapes.size(); ++i)
             {
+                const std::string name = u8"平面交叉线 #" + std::to_string(i + 1);
                 viewer.DisplayShape(boxCrossShapes[i],
-                                    Quantity_Color(Quantity_NOC_RED), AIS_WireFrame);
+                                    Quantity_Color(Quantity_NOC_RED), AIS_WireFrame, name.c_str());
             }
             // 包围盒编号：红色文字标注在各自 box 自身 Y 正方向面的中心（按 JSON 顺序从 1 编号）
             for (size_t i = 0; i < boxNumberLabels.size(); ++i)
             {
+                const std::string name = u8"编号标注 " + boxNumberLabels[i].text;
                 viewer.DisplayText(boxNumberLabels[i].position,
                                    TCollection_AsciiString(boxNumberLabels[i].text.c_str()),
-                                   Quantity_Color(Quantity_NOC_RED));
+                                   Quantity_Color(Quantity_NOC_RED), 22.0, name.c_str());
             }
             // 同一 GroupID 的总 box：透明实体 + 绿色虚线边框，仅可见边框
             for (size_t i = 0; i < boxGroupShapes.size(); ++i)
             {
+                const std::string name = u8"Group 总 Box #" + std::to_string(i + 1);
                 viewer.DisplayShapeDashed(boxGroupShapes[i],
-                                          Quantity_Color(Quantity_NOC_GREEN), 1.0, 2.0);
+                                          Quantity_Color(Quantity_NOC_GREEN), 1.0, 2.0, name.c_str());
             }
             // Ground 地面线：红色线框，与 Box 平面交叉线同一颜色定义
             for (size_t i = 0; i < groundLines.size(); ++i)
             {
+                const std::string name = u8"地面线 #" + std::to_string(i + 1);
                 viewer.DisplayShape(groundLines[i],
-                                    Quantity_Color(Quantity_NOC_RED), AIS_WireFrame);
+                                    Quantity_Color(Quantity_NOC_RED), AIS_WireFrame, name.c_str());
             }
             // FaceInfo 面轮廓线：黄色线框，同样走默认图层，不干扰其它内容
             for (size_t i = 0; i < faceLines.size(); ++i)
             {
+                const std::string name = u8"面轮廓线 #" + std::to_string(i + 1);
                 viewer.DisplayShape(faceLines[i],
-                                    Quantity_Color(Quantity_NOC_YELLOW), AIS_WireFrame);
+                                    Quantity_Color(Quantity_NOC_YELLOW), AIS_WireFrame, name.c_str());
             }
             viewer.FitAll();
             viewer.Run();
