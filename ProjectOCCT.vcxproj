@@ -119,7 +119,7 @@
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>_CONSOLE;DXFLIB_DLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>.\include;.\include\dxflib;D:\Persinal\OCCT\OCCT-7_8_0.tar\imgui\imgui;D:\Persinal\OCCT\OCCT-7_8_0.tar\imgui\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>.\include;.\include\dxflib;.\thirdpart\imgui;.\thirdpart\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
     </ClCompile>
@@ -140,7 +140,7 @@
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>NDEBUG;_CONSOLE;DXFLIB_DLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>.\include;.\include\dxflib;D:\Persinal\OCCT\OCCT-7_8_0.tar\imgui\imgui;D:\Persinal\OCCT\OCCT-7_8_0.tar\imgui\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>.\include;.\include\dxflib;.\thirdpart\imgui;.\thirdpart\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <ConformanceMode>true</ConformanceMode>
       <Optimization>Disabled</Optimization>
     </ClCompile>
@@ -161,12 +161,12 @@
     <ClCompile Include="ProjectHelper.cpp" />
     <ClCompile Include="Tests.cpp" />
     <ClCompile Include="Viewer.cpp" />
-    <ClCompile Include="D:\Persinal\OCCT\OCCT-7_8_0.tar\imgui\imgui\imgui.cpp" />
-    <ClCompile Include="D:\Persinal\OCCT\OCCT-7_8_0.tar\imgui\imgui\imgui_draw.cpp" />
-    <ClCompile Include="D:\Persinal\OCCT\OCCT-7_8_0.tar\imgui\imgui\imgui_tables.cpp" />
-    <ClCompile Include="D:\Persinal\OCCT\OCCT-7_8_0.tar\imgui\imgui\imgui_widgets.cpp" />
-    <ClCompile Include="D:\Persinal\OCCT\OCCT-7_8_0.tar\imgui\imgui\backends\imgui_impl_win32.cpp" />
-    <ClCompile Include="D:\Persinal\OCCT\OCCT-7_8_0.tar\imgui\imgui\backends\imgui_impl_opengl3.cpp" />
+    <ClCompile Include="thirdpart\imgui\imgui.cpp" />
+    <ClCompile Include="thirdpart\imgui\imgui_draw.cpp" />
+    <ClCompile Include="thirdpart\imgui\imgui_tables.cpp" />
+    <ClCompile Include="thirdpart\imgui\imgui_widgets.cpp" />
+    <ClCompile Include="thirdpart\imgui\backends\imgui_impl_win32.cpp" />
+    <ClCompile Include="thirdpart\imgui\backends\imgui_impl_opengl3.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Algorithm.h" />
