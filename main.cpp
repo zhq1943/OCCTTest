@@ -62,17 +62,22 @@ int main()
         }
     }
 
-    // JSON 包围盒测试（test6.txt：数组内 {"Box":{...}}，逐条生成 OCCT box 实体，每个 box 独立显示；
-    // 带 PlaneInfo 的 Box 额外输出对应面上的交叉线，并输出按 JSON 顺序从 1 开始的编号标注）
-    {
-        std::vector<TopoDS_Shape> jsonBoxShapes;
-        JsonBoxTest("test6.txt", jsonBoxShapes, boxCrossShapes, boxNumberLabels, boxGroupShapes,
-                    groundLines, faceLines);
-        for (size_t i = 0; i < jsonBoxShapes.size(); ++i)
-        {
-            viewShapes.push_back(jsonBoxShapes[i]);
-        }
-    }
+    // 旧 test6 结构（顶层 Box 数组）读取：函数体保留，调用注释掉。
+    //{
+    //    std::vector<TopoDS_Shape> jsonBoxShapes;
+    //    JsonBoxTest("test6.txt", jsonBoxShapes, boxCrossShapes, boxNumberLabels, boxGroupShapes,
+    //                groundLines, faceLines);
+    //    for (size_t i = 0; i < jsonBoxShapes.size(); ++i)
+    //    {
+    //        viewShapes.push_back(jsonBoxShapes[i]);
+    //    }
+    //}
+
+    // JSON 新结构测试（test6.txt：Cabinent/Children 多层 JSON，递归遍历所有 Children 叶子建模；
+    // shapes 与 names 一一对应，names 取 ParamTable.Name，供视图属性页显示）
+    std::vector<TopoDS_Shape> cabinetShapes;
+    std::vector<std::string> cabinetNames;
+    JsonCabinetTest("test6.txt", cabinetShapes, cabinetNames);
 
     // Shape 类定义测试（Shape.h：任意方向 Box/Prism/Sweep 经 Get 接口取数建模）
     ShapeClassTest();
@@ -88,12 +93,29 @@ int main()
     // 交互：左键旋转 / 右键(中键)平移 / 滚轮缩放；F 全图，R 重置，
     //       S 着色，W 线框，1/2/3/4 标准视图，Esc 退出
     // ========================================================================
-    if (!viewShapes.empty())
+    if (!viewShapes.empty() || !cabinetShapes.empty())
     {
         COCCTViewer viewer;
         if (viewer.Create(1280, 800, "OCCT 视图 - 测试模型"))
         {
             viewer.DisplayShapes(viewShapes);
+            // 新结构模型：逐个显示并按名称区分线条/实体，名称进入属性页（ParamTable.Name）
+            for (size_t i = 0; i < cabinetShapes.size(); ++i)
+            {
+                const std::string& nm = (i < cabinetNames.size()) ? cabinetNames[i] : std::string();
+                const bool isGround = (nm.size() >= 6 && nm.compare(0, 6, "Ground") == 0);
+                const bool isFace   = (nm.size() >= 8 && nm.compare(0, 8, "FaceInfo") == 0);
+                const char* namePtr = nm.empty() ? NULL : nm.c_str();
+                if (isGround)
+                    viewer.DisplayShape(cabinetShapes[i], Quantity_Color(Quantity_NOC_RED),
+                                        AIS_WireFrame, namePtr);
+                else if (isFace)
+                    viewer.DisplayShape(cabinetShapes[i], Quantity_Color(Quantity_NOC_YELLOW),
+                                        AIS_WireFrame, namePtr);
+                else
+                    viewer.DisplayShape(cabinetShapes[i], Quantity_Color(Quantity_NOC_STEELBLUE),
+                                        AIS_Shaded, namePtr);
+            }
             // 包围盒平面交叉线：红色线框叠加显示
             for (size_t i = 0; i < boxCrossShapes.size(); ++i)
             {

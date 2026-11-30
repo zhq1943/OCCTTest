@@ -1,4 +1,12 @@
-﻿#include <iostream>
+﻿// Windows 编码转换（MultiByteToWideChar）：用于 test6.txt 非 UTF-8（GBK）内容的自动转码。
+// 必须置于其它头文件之前，避免先被某些库以自制 _WINDOWS_ 桩跳过。
+// NOMINMAX 避免 windows.h 的 min/max 宏破坏后续 std::max/std::min 调用。
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+
+#include <iostream>
 #include <string>
 #include <vector>
 #include <deque>
@@ -4555,6 +4563,969 @@ int JsonBoxTest(const char* file, std::vector<TopoDS_Shape>& boxShapes,
               << " 地面线=" << groundLines.size() << " 面轮廓线=" << faceLines.size()
               << " 整体范围 X[" << xmin << "," << xmax << "] Y[" << ymin << "," << ymax
               << "] Z[" << zmin << "," << zmax << "]" << std::endl;
+
+    return failCount == 0 ? 0 : -1;
+}
+
+// ============================================================================
+// 新 test6.txt 结构（Cabinent / Children 多层 JSON）解析与建模
+//
+// 顶层数组元素分三类：
+//   {"Cabinent":[{ "Children":[[节点,...],...], "Component":{"ParamTable":{"Name":..}} }]}
+//   {"Ground":[{"Line":{"start":{x,y,z},"end":{x,y,z}}}, ...]}
+//   {"FaceInfo":[{"start":{x,y,z},"end":{x,y,z}}, ...]}
+// 节点对象统一含 "Children"（数组的数组，null=叶子）和一个类型键：
+//   Component / Polymorphism：容器，仅继续遍历 Children；
+//   Prism：Outline=[{PlaneNormal}, {Type:"Segment",Start,End}
+//                    | {Type:"Arc",Center,Radius,PlaneNormalDir,Start,End}, ...]，
+//          Thickness 拉伸厚度，ParamTable.Name 对象名；
+//   Box：Box={BoxDirX/Y/Z, BoxSize, MinimumPoint}（大写键，方向向量非单位长度），
+//        ParamTable.Name 对象名；
+//   Sweep：Section=[{PlaneNormal},段/弧...]（局部 2D 坐标），
+//          Sweep=[{PlaneNormal},段/弧...,{StartAng,EndAng}]（3D 路径），无 ParamTable。
+// ============================================================================
+
+// 严格 UTF-8 字节序列校验：拒绝非法起始/续字节、过长编码、代理区与超出 U+10FFFF。
+static bool IsValidUtf8Text(const std::string& s)
+{
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n)
+    {
+        const unsigned char c = (unsigned char)s[i];
+        int extra = 0;
+        unsigned int cp = 0;
+        if (c < 0x80)
+        {
+            ++i;
+            continue;
+        }
+        else if ((c & 0xE0) == 0xC0) { extra = 1; cp = c & 0x1Fu; }
+        else if ((c & 0xF0) == 0xE0) { extra = 2; cp = c & 0x0Fu; }
+        else if ((c & 0xF8) == 0xF0) { extra = 3; cp = c & 0x07u; }
+        else
+            return false;
+
+        if (i + (size_t)extra >= n)
+            return false;
+        for (int k = 1; k <= extra; ++k)
+        {
+            const unsigned char cc = (unsigned char)s[i + (size_t)k];
+            if ((cc & 0xC0) != 0x80)
+                return false;
+            cp = (cp << 6) | (cc & 0x3Fu);
+        }
+        // 过长编码 / 代理区 / 超出 Unicode 范围
+        if ((extra == 1 && cp < 0x80u) || (extra == 2 && cp < 0x800u) ||
+            (extra == 3 && cp < 0x10000u) || cp > 0x10FFFFu ||
+            (cp >= 0xD800u && cp <= 0xDFFFu))
+            return false;
+        i += (size_t)extra + 1;
+    }
+    return true;
+}
+
+// 指定代码页文本 -> UTF-8（用于 GBK(936) 转码）
+static std::string ConvertCodePageToUtf8(const std::string& src, UINT codePage)
+{
+    if (src.empty())
+        return std::string();
+    const int wlen = MultiByteToWideChar(codePage, 0, src.data(), (int)src.size(), NULL, 0);
+    if (wlen <= 0)
+        return std::string();
+    std::wstring wbuf((size_t)wlen, L'\0');
+    MultiByteToWideChar(codePage, 0, src.data(), (int)src.size(), &wbuf[0], wlen);
+    const int ulen = WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), wlen, NULL, 0, NULL, NULL);
+    if (ulen <= 0)
+        return std::string();
+    std::string ubuf((size_t)ulen, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), wlen, &ubuf[0], ulen, NULL, NULL);
+    return ubuf;
+}
+
+// 读取 JSON 文本：二进制读入 -> 去 UTF-8 BOM -> 非 UTF-8 时按 GBK(936) 转 UTF-8。
+static bool ReadJsonTextAutoEncoding(const char* file, std::string& text)
+{
+    std::ifstream fin(file, std::ios::binary);
+    if (!fin.is_open())
+    {
+        std::cout << "错误：无法打开JSON数据文件: " << file << std::endl;
+        return false;
+    }
+    std::stringstream ss;
+    ss << fin.rdbuf();
+    if (fin.bad())
+    {
+        std::cout << "错误：JSON数据文件读取失败: " << file << std::endl;
+        return false;
+    }
+    text = ss.str();
+    if (text.size() >= 3 &&
+        (unsigned char)text[0] == 0xEF &&
+        (unsigned char)text[1] == 0xBB &&
+        (unsigned char)text[2] == 0xBF)
+        text.erase(0, 3);
+
+    if (!IsValidUtf8Text(text))
+    {
+        std::string converted = ConvertCodePageToUtf8(text, 936);
+        if (converted.empty())
+        {
+            std::cout << "错误：文件既不是合法 UTF-8，也无法按 GBK 转码: " << file << std::endl;
+            return false;
+        }
+        text.swap(converted);
+        std::cout << "提示：文件非 UTF-8 编码，已按 GBK(936) 转为 UTF-8 后解析" << std::endl;
+    }
+    return true;
+}
+
+// 取对象内 ParamTable.Name（不存在时返回空串）
+static std::string JsonParamName(const nlohmann::json& obj)
+{
+    if (!obj.is_object() || !obj.contains("ParamTable") || !obj["ParamTable"].is_object())
+        return std::string();
+    const nlohmann::json& pt = obj["ParamTable"];
+    if (pt.contains("Name") && pt["Name"].is_string())
+        return pt["Name"].get<std::string>();
+    return std::string();
+}
+
+// 解析 Prism/Sweep 的段条目（3D）：Segment 或 Arc（Center/Radius/PlaneNormalDir/Start/End）。
+// 圆弧方向约定：绕 PlaneNormalDir 逆时针由 Start 到 End（数据实测均满足该约定）。
+static bool ParseJsonPolySeg3D(const nlohmann::json& o, SweepPathSeg& seg, const std::string& what)
+{
+    if (!o.is_object() || !o.contains("Type"))
+        return false;
+    const std::string type = o["Type"].get<std::string>();
+    if (!o.contains("Start") || !o.contains("End"))
+    {
+        std::cout << "JSON错误：" << what << " 缺少 Start/End" << std::endl;
+        return false;
+    }
+    if (!ParseJsonPoint(o["Start"], seg.start, what + ".Start") ||
+        !ParseJsonPoint(o["End"],   seg.end,   what + ".End"))
+        return false;
+
+    if (type == "Segment")
+    {
+        seg.isArc = false;
+        return true;
+    }
+    if (type == "Arc")
+    {
+        if (!o.contains("Center") || !o.contains("Radius") || !o.contains("PlaneNormalDir"))
+        {
+            std::cout << "JSON错误：" << what << " 圆弧缺少 Center/Radius/PlaneNormalDir" << std::endl;
+            return false;
+        }
+        gp_Pnt c, n;
+        if (!ParseJsonPoint(o["Center"], c, what + ".Center") ||
+            !ParseJsonPoint(o["PlaneNormalDir"], n, what + ".PlaneNormalDir"))
+            return false;
+        const double r = o["Radius"].get<double>();
+        gp_Vec nv(n.X(), n.Y(), n.Z());
+        if (r <= 1.0e-9 || nv.Magnitude() < 1.0e-9)
+        {
+            std::cout << "JSON错误：" << what << " 圆弧半径或法向非法" << std::endl;
+            return false;
+        }
+        seg.isArc = true;
+        seg.arcCenter = c;
+        seg.arcRadius = r;
+        seg.arcAxis = gp_Dir(nv);
+        return true;
+    }
+    std::cout << "JSON错误：" << what << " 未知段类型 " << type << std::endl;
+    return false;
+}
+
+// 闭合轮廓段链：已闭合且首尾相连则原样保留；否则复用 OrderSweepPathSegments 重排为闭合链。
+static bool EnsureClosedSegChain(std::vector<SweepPathSeg>& segs, const std::string& tag)
+{
+    if (segs.size() < 2)
+    {
+        std::cout << tag << "轮廓段不足（<2）" << std::endl;
+        return false;
+    }
+    bool ordered = segs.front().start.Distance(segs.back().end) < 1.0e-4;
+    for (size_t i = 0; ordered && i + 1 < segs.size(); ++i)
+        if (segs[i].end.Distance(segs[i + 1].start) > 1.0e-4)
+            ordered = false;
+    if (ordered)
+        return true;
+
+    SweepPathData in, out;
+    in.segments = segs;
+    if (!OrderSweepPathSegments(in, out))
+        return false;
+    segs = out.segments;
+    if (segs.front().start.Distance(segs.back().end) > 1.0e-4)
+    {
+        std::cout << tag << "轮廓重排后未闭合" << std::endl;
+        return false;
+    }
+    return true;
+}
+
+// 3D 闭合轮廓段链 -> wire。
+// 相邻段共享容差顶点（1e-4），圆弧/直线均以显式参数界裁剪，保证拓扑必然连通。
+static TopoDS_Wire Build3DWireFromPathSegs(const std::vector<SweepPathSeg>& segs,
+                                           const std::string& tag)
+{
+    if (segs.empty())
+        return TopoDS_Wire();
+
+    const double vertexTol = 1.0e-4;
+    auto makeVertexTol = [vertexTol](const gp_Pnt& p) {
+        TopoDS_Vertex v = BRepBuilderAPI_MakeVertex(p);
+        static_cast<BRep_TVertex*>(v.TShape().get())->Tolerance(vertexTol);
+        return v;
+    };
+
+    const size_t n = segs.size();
+    std::vector<TopoDS_Vertex> verts(n + 1);
+    for (size_t i = 0; i < n; ++i)
+        verts[i] = makeVertexTol(segs[i].start);
+    verts[n] = verts[0];
+
+    BRepBuilderAPI_MakeWire wireMaker;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const SweepPathSeg& s = segs[i];
+        TopoDS_Edge edge;
+        if (s.isArc)
+        {
+            gp_Ax2 ax(s.arcCenter, s.arcAxis);
+            gp_Circ circ(ax, s.arcRadius);
+            const gp_Dir xd = ax.XDirection();
+            const gp_Dir yd = ax.YDirection();
+            gp_Vec v1(s.arcCenter, s.start);
+            gp_Vec v2(s.arcCenter, s.end);
+            double a1 = atan2(v1.Dot(yd), v1.Dot(xd));
+            double a2 = atan2(v2.Dot(yd), v2.Dot(xd));
+            double span = a2 - a1;
+            while (span <= 0.0)
+                span += 2.0 * AXO_PI;      // 数据约定：绕 arcAxis 逆时针
+            a2 = a1 + span;
+
+            Handle(Geom_Circle) hCirc = new Geom_Circle(circ);
+            BRepBuilderAPI_MakeEdge edgeMaker(hCirc, verts[i], verts[i + 1], a1, a2);
+            if (!edgeMaker.IsDone())
+            {
+                std::cout << tag << "圆弧边构造失败（段" << (i + 1) << "）" << std::endl;
+                return TopoDS_Wire();
+            }
+            edge = edgeMaker.Edge();
+        }
+        else
+        {
+            gp_Vec v(s.start, s.end);
+            const double len = v.Magnitude();
+            if (len < 1.0e-9)
+            {
+                std::cout << tag << "直线段退化（段" << (i + 1) << "）" << std::endl;
+                return TopoDS_Wire();
+            }
+            gp_Lin lin(s.start, gp_Dir(v));
+            Handle(Geom_Line) hLin = new Geom_Line(lin);
+            BRepBuilderAPI_MakeEdge edgeMaker(hLin, verts[i], verts[i + 1], 0.0, len);
+            if (!edgeMaker.IsDone())
+            {
+                std::cout << tag << "直线边构造失败（段" << (i + 1) << "）" << std::endl;
+                return TopoDS_Wire();
+            }
+            edge = edgeMaker.Edge();
+        }
+        wireMaker.Add(edge);
+        if (!wireMaker.IsDone())
+        {
+            std::cout << tag << "轮廓 wire 组装失败（段" << (i + 1) << "）" << std::endl;
+            return TopoDS_Wire();
+        }
+    }
+    return wireMaker.Wire();
+}
+
+// 圆环轮廓（全部为整圆）棱柱：最大圆作外边界，其余作内孔，沿 planeNormal 拉伸 thickness。
+static TopoDS_Shape BuildRingPrismSolidEx(const std::vector<SweepPathSeg>& segs,
+                                          const gp_Dir& planeNormal,
+                                          double thickness,
+                                          const std::string& tag)
+{
+    struct CircleInfo
+    {
+        gp_Pnt center;
+        double radius;
+        gp_Dir axis;
+    };
+    std::vector<CircleInfo> circles;
+    for (size_t i = 0; i < segs.size(); ++i)
+    {
+        CircleInfo ci;
+        ci.center = segs[i].arcCenter;
+        ci.radius = segs[i].arcRadius;
+        ci.axis   = segs[i].arcAxis;
+        circles.push_back(ci);
+    }
+    std::sort(circles.begin(), circles.end(),
+              [](const CircleInfo& a, const CircleInfo& b) { return a.radius > b.radius; });
+
+    auto makeCircleWire = [](const CircleInfo& ci) -> TopoDS_Wire {
+        Handle(Geom_Circle) hCirc = new Geom_Circle(gp_Ax2(ci.center, ci.axis), ci.radius);
+        BRepBuilderAPI_MakeEdge edgeMaker(hCirc);
+        if (!edgeMaker.IsDone())
+            return TopoDS_Wire();
+        BRepBuilderAPI_MakeWire wireMaker(edgeMaker.Edge());
+        if (!wireMaker.IsDone())
+            return TopoDS_Wire();
+        return wireMaker.Wire();
+    };
+
+    TopoDS_Wire outerWire = makeCircleWire(circles.front());
+    if (outerWire.IsNull())
+    {
+        std::cout << tag << "外圆 wire 构造失败" << std::endl;
+        return TopoDS_Shape();
+    }
+    std::vector<TopoDS_Wire> holeWires;
+    for (size_t i = 1; i < circles.size(); ++i)
+    {
+        TopoDS_Wire w = makeCircleWire(circles[i]);
+        if (!w.IsNull())
+            holeWires.push_back(w);
+    }
+
+    TopoDS_Face face = BuildFaceWithHoles(outerWire, holeWires,
+                                          circles.front().center, planeNormal, 1.0e-6);
+    if (face.IsNull())
+    {
+        std::cout << tag << "圆环底面构造失败" << std::endl;
+        return TopoDS_Shape();
+    }
+
+    gp_Vec extrudeVec(planeNormal);
+    extrudeVec.Multiply(thickness);
+    BRepPrimAPI_MakePrism prismMaker(face, extrudeVec);
+    if (!prismMaker.IsDone())
+    {
+        std::cout << tag << "圆环拉伸失败" << std::endl;
+        return TopoDS_Shape();
+    }
+    TopoDS_Shape solid = prismMaker.Shape();
+    if (solid.IsNull())
+    {
+        std::cout << tag << "圆环拉伸结果为空" << std::endl;
+        return TopoDS_Shape();
+    }
+    BRepLib::BuildCurves3d(solid);
+    std::cout << tag << "圆环（外径" << circles.front().radius << "，内孔"
+              << (circles.size() > 1 ? circles[1].radius : 0.0) << "）建模完成" << std::endl;
+    return solid;
+}
+
+// Prism 节点 -> 拉伸实体（轮廓 wire + BuildFaceWithHoles + MakePrism）
+static TopoDS_Shape BuildPrismNodeSolid(const nlohmann::json& prismObj,
+                                        const std::string& name, size_t index)
+{
+    const std::string tag = "[" + name + " #" + std::to_string(index) + "] ";
+    if (!prismObj.is_object() || !prismObj.contains("Outline") || !prismObj["Outline"].is_array())
+    {
+        std::cout << tag << "Prism 缺少 Outline 数组" << std::endl;
+        return TopoDS_Shape();
+    }
+    if (!prismObj.contains("Thickness") || !prismObj["Thickness"].is_number())
+    {
+        std::cout << tag << "Prism 缺少 Thickness 数值" << std::endl;
+        return TopoDS_Shape();
+    }
+    const double thickness = prismObj["Thickness"].get<double>();
+    if (thickness <= 0.0)
+    {
+        std::cout << tag << "Prism.Thickness 必须 > 0" << std::endl;
+        return TopoDS_Shape();
+    }
+
+    bool gotNormal = false;
+    gp_Dir planeNormal;
+    std::vector<SweepPathSeg> segs;
+    const nlohmann::json& outline = prismObj["Outline"];
+    for (size_t i = 0; i < outline.size(); ++i)
+    {
+        const nlohmann::json& o = outline[i];
+        if (!o.is_object())
+            continue;
+        if (o.contains("PlaneNormal") && !o.contains("Type"))
+        {
+            gp_Pnt n;
+            if (!ParseJsonPoint(o["PlaneNormal"], n, "Prism.PlaneNormal"))
+                return TopoDS_Shape();
+            gp_Vec nv(n.X(), n.Y(), n.Z());
+            if (nv.Magnitude() < 1.0e-9)
+            {
+                std::cout << tag << "Prism.PlaneNormal 为零向量" << std::endl;
+                return TopoDS_Shape();
+            }
+            planeNormal = gp_Dir(nv);
+            gotNormal = true;
+        }
+        else if (o.contains("Type"))
+        {
+            SweepPathSeg s;
+            if (!ParseJsonPolySeg3D(o, s, "Prism.Outline"))
+                return TopoDS_Shape();
+            segs.push_back(s);
+        }
+    }
+    if (!gotNormal || segs.empty())
+    {
+        std::cout << tag << "Prism 缺少 PlaneNormal 或有效轮廓段" << std::endl;
+        return TopoDS_Shape();
+    }
+
+    // 圆环特例：全部轮廓段均为首尾重合的整圆（如 PGWL0032 的两条同心圆）
+    bool allFullCircles = true;
+    for (size_t i = 0; i < segs.size(); ++i)
+    {
+        if (!segs[i].isArc || segs[i].start.Distance(segs[i].end) > 1.0e-6)
+        {
+            allFullCircles = false;
+            break;
+        }
+    }
+    if (allFullCircles)
+        return BuildRingPrismSolidEx(segs, planeNormal, thickness, tag);
+
+    if (!EnsureClosedSegChain(segs, tag))
+        return TopoDS_Shape();
+
+    TopoDS_Wire outerWire = Build3DWireFromPathSegs(segs, tag);
+    if (outerWire.IsNull())
+        return TopoDS_Shape();
+
+    std::vector<TopoDS_Wire> noHoles;
+    TopoDS_Face baseFace = BuildFaceWithHoles(outerWire, noHoles,
+                                              segs.front().start, planeNormal, 1.0e-6);
+    if (baseFace.IsNull())
+    {
+        std::cout << tag << "底面构造失败（BuildFaceWithHoles 返回空）" << std::endl;
+        return TopoDS_Shape();
+    }
+
+    gp_Vec extrudeVec(planeNormal);
+    extrudeVec.Multiply(thickness);
+    BRepPrimAPI_MakePrism prismMaker(baseFace, extrudeVec);
+    if (!prismMaker.IsDone())
+    {
+        std::cout << tag << "MakePrism 拉伸失败" << std::endl;
+        return TopoDS_Shape();
+    }
+    TopoDS_Shape prism = prismMaker.Shape();
+    if (prism.IsNull())
+    {
+        std::cout << tag << "拉伸结果为空" << std::endl;
+        return TopoDS_Shape();
+    }
+    BRepLib::BuildCurves3d(prism);
+    BRepCheck_Analyzer checker(prism);
+    if (!checker.IsValid())
+        std::cout << tag << "警告：拓扑检查未通过（仍输出供观察）" << std::endl;
+    return prism;
+}
+
+// Sweep 节点 -> 扫掠壳。
+// Section 为局部 2D 坐标（x,y 作 U/V），按旧 BuildSolidFromJsonItem 约定放置：
+//   截面法向 = 路径首段切向 T，U = 扫掠平面法向 × T，V = T × U；
+// 路径按 3D 段（Segment/Arc）建模；StartAng/EndAng 忽略（本数据恒为 0）。
+static TopoDS_Shape BuildSweepNodeSolid(const nlohmann::json& sweepObj,
+                                        const std::string& name, size_t index)
+{
+    const std::string tag = "[" + name + " #" + std::to_string(index) + "] ";
+    if (!sweepObj.is_object() ||
+        !sweepObj.contains("Section") || !sweepObj["Section"].is_array() ||
+        !sweepObj.contains("Sweep")   || !sweepObj["Sweep"].is_array())
+    {
+        std::cout << tag << "Sweep 缺少 Section/Sweep 数组" << std::endl;
+        return TopoDS_Shape();
+    }
+
+    auto wrap2Pi = [](double a) {
+        while (a < 0.0)           a += 2.0 * AXO_PI;
+        while (a >= 2.0 * AXO_PI) a -= 2.0 * AXO_PI;
+        return a;
+    };
+
+    // --- Section：PlaneNormal + Segment/Arc（局部 2D）---
+    bool gotSecNormal = false;
+    gp_Dir sectionPlaneNormal;
+    std::vector<SectionSeg> sectionSegs;
+    for (size_t i = 0; i < sweepObj["Section"].size(); ++i)
+    {
+        const nlohmann::json& o = sweepObj["Section"][i];
+        if (!o.is_object())
+            continue;
+        if (o.contains("PlaneNormal") && !o.contains("Type"))
+        {
+            gp_Pnt n;
+            if (!ParseJsonPoint(o["PlaneNormal"], n, "Sweep.Section.PlaneNormal"))
+                return TopoDS_Shape();
+            gp_Vec nv(n.X(), n.Y(), n.Z());
+            if (nv.Magnitude() < 1.0e-9)
+            {
+                std::cout << tag << "Section.PlaneNormal 为零向量" << std::endl;
+                return TopoDS_Shape();
+            }
+            sectionPlaneNormal = gp_Dir(nv);
+            gotSecNormal = true;
+        }
+        else if (o.contains("Type"))
+        {
+            const std::string type = o["Type"].get<std::string>();
+            if (!o.contains("Start") || !o.contains("End"))
+            {
+                std::cout << tag << "Section 段缺少 Start/End" << std::endl;
+                return TopoDS_Shape();
+            }
+            gp_Pnt sp, ep;
+            if (!ParseJsonPoint(o["Start"], sp, "Sweep.Section.Start") ||
+                !ParseJsonPoint(o["End"],   ep, "Sweep.Section.End"))
+                return TopoDS_Shape();
+
+            if (type == "Segment")
+            {
+                SectionSeg s;
+                s.isArc = false;
+                s.lineStart = gp_Pnt2d(sp.X(), sp.Y());
+                s.lineEnd   = gp_Pnt2d(ep.X(), ep.Y());
+                s.lineLength = s.lineStart.Distance(s.lineEnd);
+                sectionSegs.push_back(s);
+            }
+            else if (type == "Arc")
+            {
+                if (!o.contains("Center") || !o.contains("Radius") || !o.contains("PlaneNormalDir"))
+                {
+                    std::cout << tag << "Section 圆弧缺少 Center/Radius/PlaneNormalDir" << std::endl;
+                    return TopoDS_Shape();
+                }
+                gp_Pnt cp, np;
+                if (!ParseJsonPoint(o["Center"], cp, "Sweep.Section.Center") ||
+                    !ParseJsonPoint(o["PlaneNormalDir"], np, "Sweep.Section.PlaneNormalDir"))
+                    return TopoDS_Shape();
+                const double r = o["Radius"].get<double>();
+                gp_Vec axis(np.X(), np.Y(), np.Z());
+                const double axisDot = axis.Dot(gp_Vec(sectionPlaneNormal));
+
+                SectionSeg s;
+                s.isArc = true;
+                s.arcCenter = gp_Pnt2d(cp.X(), cp.Y());
+                s.arcRadius = r;
+                s.lineStart = gp_Pnt2d(sp.X(), sp.Y());
+                s.lineEnd   = gp_Pnt2d(ep.X(), ep.Y());
+                s.lineLength = 0.0;
+                s.isClockwise = (axisDot < 0.0);
+                const double a1 = atan2(s.lineStart.Y() - s.arcCenter.Y(),
+                                        s.lineStart.X() - s.arcCenter.X());
+                const double a2 = atan2(s.lineEnd.Y() - s.arcCenter.Y(),
+                                        s.lineEnd.X() - s.arcCenter.X());
+                s.startAngle = a1;
+                s.endAngle = s.isClockwise ? a1 - wrap2Pi(a1 - a2)
+                                           : a1 + wrap2Pi(a2 - a1);
+                sectionSegs.push_back(s);
+            }
+            else
+            {
+                std::cout << tag << "Section 未知段类型 " << type << std::endl;
+                return TopoDS_Shape();
+            }
+        }
+    }
+    if (!gotSecNormal || sectionSegs.size() < 2)
+    {
+        std::cout << tag << "Section 缺少 PlaneNormal 或有效段" << std::endl;
+        return TopoDS_Shape();
+    }
+
+    // --- Sweep 路径：PlaneNormal + Segment/Arc（3D），忽略 StartAng/EndAng ---
+    bool gotSwpNormal = false;
+    gp_Dir sweepPlaneNormal;
+    std::vector<SweepPathSeg> rawPath;
+    for (size_t i = 0; i < sweepObj["Sweep"].size(); ++i)
+    {
+        const nlohmann::json& o = sweepObj["Sweep"][i];
+        if (!o.is_object())
+            continue;
+        if (o.contains("PlaneNormal") && !o.contains("Type"))
+        {
+            gp_Pnt n;
+            if (!ParseJsonPoint(o["PlaneNormal"], n, "Sweep.Path.PlaneNormal"))
+                return TopoDS_Shape();
+            gp_Vec nv(n.X(), n.Y(), n.Z());
+            if (nv.Magnitude() < 1.0e-9)
+            {
+                std::cout << tag << "Sweep.PlaneNormal 为零向量" << std::endl;
+                return TopoDS_Shape();
+            }
+            sweepPlaneNormal = gp_Dir(nv);
+            gotSwpNormal = true;
+        }
+        else if (o.contains("Type"))
+        {
+            SweepPathSeg s;
+            if (!ParseJsonPolySeg3D(o, s, "Sweep.Path"))
+                return TopoDS_Shape();
+            rawPath.push_back(s);
+        }
+    }
+    if (!gotSwpNormal || rawPath.empty())
+    {
+        std::cout << tag << "Sweep 路径缺少 PlaneNormal 或有效段" << std::endl;
+        return TopoDS_Shape();
+    }
+
+    // 路径排序（允许开口）：已首尾相连则原样，否则复用 OrderSweepPathSegments 重排
+    std::vector<SweepPathSeg> pathSegs;
+    {
+        bool ordered = true;
+        for (size_t i = 0; ordered && i + 1 < rawPath.size(); ++i)
+            if (rawPath[i].end.Distance(rawPath[i + 1].start) > 1.0e-4)
+                ordered = false;
+        if (ordered)
+        {
+            pathSegs = rawPath;
+        }
+        else
+        {
+            SweepPathData in, out;
+            in.segments = rawPath;
+            if (!OrderSweepPathSegments(in, out))
+                return TopoDS_Shape();
+            pathSegs = out.segments;
+        }
+    }
+
+    // --- 截面框架 ---
+    gp_Vec tvec(pathSegs.front().start, pathSegs.front().end);
+    if (tvec.Magnitude() < 1.0e-9)
+    {
+        std::cout << tag << "路径首段退化，无法确定切向" << std::endl;
+        return TopoDS_Shape();
+    }
+    const gp_Dir tangent(tvec);
+    gp_Vec uVec = gp_Vec(sweepPlaneNormal).Crossed(gp_Vec(tangent));
+    if (uVec.Magnitude() < 1.0e-9)
+    {
+        std::cout << tag << "路径切向与扫掠平面法向平行，无法确定截面姿态" << std::endl;
+        return TopoDS_Shape();
+    }
+
+    SectionProfileData profile;
+    profile.planeOrigin = pathSegs.front().start;
+    profile.planeNormal = tangent;
+    profile.planeXRef   = gp_Dir(uVec);
+    profile.segments    = sectionSegs;
+    if (!ValidateSectionProfile(profile))
+        return TopoDS_Shape();
+
+    SweepPathData pathData;
+    pathData.segments = pathSegs;
+    TopoDS_Wire spineWire   = BuildWireFromSweepPath(pathData);
+    TopoDS_Wire sectionWire = BuildWireFromSection(profile);
+    if (spineWire.IsNull() || sectionWire.IsNull())
+    {
+        std::cout << tag << "脊线或截面 wire 构造失败" << std::endl;
+        return TopoDS_Shape();
+    }
+
+    TopoDS_Shape shell = BuildSweepShell(spineWire, sectionWire);
+    if (shell.IsNull())
+    {
+        std::cout << tag << "扫掠壳生成失败" << std::endl;
+        return TopoDS_Shape();
+    }
+    return shell;
+}
+
+// Box 节点 -> 包围盒实体。
+// Box 对象形如 {"Box":{"Box":{BoxDirX/Y/Z,BoxSize,MinimumPoint},"ParamTable":{..}}}；
+// 方向向量非单位长度，先归一化，再交给 BuildBoxSolid（最小角点 + 三正交方向 + 三向尺寸）。
+static TopoDS_Shape BuildBoxNodeSolid(const nlohmann::json& boxObj,
+                                      const std::string& name, size_t index)
+{
+    const std::string tag = "[" + name + " #" + std::to_string(index) + "] ";
+    if (!boxObj.is_object() || !boxObj.contains("Box") || !boxObj["Box"].is_object())
+    {
+        std::cout << tag << "Box 缺少内层 Box 对象" << std::endl;
+        return TopoDS_Shape();
+    }
+    const nlohmann::json& in = boxObj["Box"];
+    if (!in.contains("BoxDirX") || !in.contains("BoxDirY") || !in.contains("BoxDirZ") ||
+        !in.contains("BoxSize") || (!in.contains("MinimumPoint") && !in.contains("MinimunPoint")))
+    {
+        std::cout << tag << "Box 缺少方向/尺寸/最小点字段" << std::endl;
+        return TopoDS_Shape();
+    }
+
+    gp_Pnt dx, dy, dz, sz, mn;
+    if (!ParseJsonPointCI(in["BoxDirX"], dx, "Box.BoxDirX") ||
+        !ParseJsonPointCI(in["BoxDirY"], dy, "Box.BoxDirY") ||
+        !ParseJsonPointCI(in["BoxDirZ"], dz, "Box.BoxDirZ") ||
+        !ParseJsonPointCI(in["BoxSize"], sz, "Box.BoxSize"))
+        return TopoDS_Shape();
+    if (!in.contains("MinimumPoint"))
+    {
+        if (!ParseJsonPointCI(in["MinimunPoint"], mn, "Box.MinimunPoint"))
+            return TopoDS_Shape();
+    }
+    else if (!ParseJsonPointCI(in["MinimumPoint"], mn, "Box.MinimumPoint"))
+        return TopoDS_Shape();
+
+    gp_Vec vx(dx.X(), dx.Y(), dx.Z());
+    gp_Vec vy(dy.X(), dy.Y(), dy.Z());
+    gp_Vec vz(dz.X(), dz.Y(), dz.Z());
+    if (vx.Magnitude() < 1.0e-9 || vy.Magnitude() < 1.0e-9 || vz.Magnitude() < 1.0e-9)
+    {
+        std::cout << tag << "Box 方向向量为零" << std::endl;
+        return TopoDS_Shape();
+    }
+    if (sz.X() <= 0.0 || sz.Y() <= 0.0 || sz.Z() <= 0.0)
+    {
+        std::cout << tag << "Box 尺寸必须 > 0" << std::endl;
+        return TopoDS_Shape();
+    }
+
+    JsonBoxItem b;
+    b.boxDirX = gp_Dir(vx);
+    b.boxDirY = gp_Dir(vy);
+    b.boxDirZ = gp_Dir(vz);
+    b.sizeX = sz.X();
+    b.sizeY = sz.Y();
+    b.sizeZ = sz.Z();
+    b.minimumPoint = mn;
+    b.dotXY = b.boxDirX.Dot(b.boxDirY);
+    b.dotXZ = b.boxDirX.Dot(b.boxDirZ);
+    b.dotYZ = b.boxDirY.Dot(b.boxDirZ);
+    b.orthoWarn = (fabs(b.dotXY) > 1.0e-6 || fabs(b.dotXZ) > 1.0e-6 || fabs(b.dotYZ) > 1.0e-6);
+    b.hasPlane = false;
+    b.groupID = 0;
+    return BuildBoxSolid(b, index);
+}
+
+// 递归遍历节点树：叶子（Prism/Box/Sweep）逐个建模追加，Component/Polymorphism 仅下钻。
+static void CollectCabinetNodeShapes(const nlohmann::json& node,
+                                     std::vector<TopoDS_Shape>& shapes,
+                                     std::vector<std::string>& names,
+                                     size_t& prismIdx, size_t& boxIdx, size_t& sweepIdx,
+                                     int& okCount, int& failCount)
+{
+    if (!node.is_object())
+        return;
+
+    if (node.contains("Prism") && node["Prism"].is_object())
+    {
+        ++prismIdx;
+        std::string name = JsonParamName(node["Prism"]);
+        if (name.empty())
+            name = "Prism #" + std::to_string(prismIdx);
+        TopoDS_Shape s = BuildPrismNodeSolid(node["Prism"], name, prismIdx);
+        if (!s.IsNull())
+        {
+            shapes.push_back(s);
+            names.push_back(name);
+            ++okCount;
+        }
+        else
+        {
+            ++failCount;
+        }
+    }
+    else if (node.contains("Box") && node["Box"].is_object())
+    {
+        ++boxIdx;
+        std::string name = JsonParamName(node["Box"]);
+        if (name.empty())
+            name = "Box #" + std::to_string(boxIdx);
+        TopoDS_Shape s = BuildBoxNodeSolid(node["Box"], name, boxIdx);
+        if (!s.IsNull())
+        {
+            shapes.push_back(s);
+            names.push_back(name);
+            ++okCount;
+        }
+        else
+        {
+            ++failCount;
+        }
+    }
+    else if (node.contains("Sweep") && node["Sweep"].is_object())
+    {
+        ++sweepIdx;
+        const std::string name = "Sweep #" + std::to_string(sweepIdx);
+        TopoDS_Shape s = BuildSweepNodeSolid(node["Sweep"], name, sweepIdx);
+        if (!s.IsNull())
+        {
+            shapes.push_back(s);
+            names.push_back(name);
+            ++okCount;
+        }
+        else
+        {
+            ++failCount;
+        }
+    }
+    // Component / Polymorphism：不产出几何，仅作为容器继续遍历 Children
+
+    if (node.contains("Children") && node["Children"].is_array())
+    {
+        for (size_t gi = 0; gi < node["Children"].size(); ++gi)
+        {
+            const nlohmann::json& group = node["Children"][gi];
+            if (!group.is_array())
+                continue;
+            for (size_t ci = 0; ci < group.size(); ++ci)
+                CollectCabinetNodeShapes(group[ci], shapes, names,
+                                         prismIdx, boxIdx, sweepIdx, okCount, failCount);
+        }
+    }
+}
+
+// 新 test6.txt 结构测试入口：自动识别编码 -> 解析 -> 递归遍历建模 -> 输出 shapes/names。
+// 返回：0=全部成功；-1=读取/解析失败或存在建模失败条目。
+int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
+                    std::vector<std::string>& names)
+{
+    std::cout << "\n--- JSON 新结构测试（Cabinent/Children，文件: " << file << "）---" << std::endl;
+    shapes.clear();
+    names.clear();
+
+    std::string text;
+    if (!ReadJsonTextAutoEncoding(file, text))
+        return -1;
+
+    nlohmann::json root;
+    try
+    {
+        root = nlohmann::json::parse(text);
+    }
+    catch (const nlohmann::json::parse_error& e)
+    {
+        std::cout << "错误：JSON格式错误: " << e.what() << std::endl;
+        return -1;
+    }
+    if (!root.is_array())
+    {
+        std::cout << "错误：JSON顶层必须是数组" << std::endl;
+        return -1;
+    }
+
+    size_t prismIdx = 0, boxIdx = 0, sweepIdx = 0, groundIdx = 0, faceIdx = 0;
+    int okCount = 0, failCount = 0, cabCount = 0, groundCount = 0, faceCount = 0;
+
+    for (size_t i = 0; i < root.size(); ++i)
+    {
+        const nlohmann::json& elem = root[i];
+        if (!elem.is_object())
+            continue;
+
+        if (elem.contains("Cabinent") && elem["Cabinent"].is_array())
+        {
+            for (size_t ci = 0; ci < elem["Cabinent"].size(); ++ci)
+            {
+                const nlohmann::json& cab = elem["Cabinent"][ci];
+                if (!cab.is_object())
+                    continue;
+                ++cabCount;
+                if (cab.contains("Children") && cab["Children"].is_array())
+                {
+                    for (size_t gi = 0; gi < cab["Children"].size(); ++gi)
+                    {
+                        const nlohmann::json& group = cab["Children"][gi];
+                        if (!group.is_array())
+                            continue;
+                        for (size_t ni = 0; ni < group.size(); ++ni)
+                            CollectCabinetNodeShapes(group[ni], shapes, names,
+                                                     prismIdx, boxIdx, sweepIdx, okCount, failCount);
+                    }
+                }
+            }
+        }
+        else if (elem.contains("Ground") && elem["Ground"].is_array())
+        {
+            std::vector<std::pair<gp_Pnt, gp_Pnt> > lines;
+            for (size_t gi = 0; gi < elem["Ground"].size(); ++gi)
+            {
+                const nlohmann::json& g = elem["Ground"][gi];
+                if (!g.is_object() || !g.contains("Line") || !g["Line"].is_object())
+                    continue;
+                const nlohmann::json& line = g["Line"];
+                if (!line.contains("start") || !line.contains("end"))
+                    continue;
+                gp_Pnt a, b;
+                if (!ParseJsonPointCI(line["start"], a, "Ground.Line.start") ||
+                    !ParseJsonPointCI(line["end"],   b, "Ground.Line.end"))
+                    continue;
+                lines.push_back(std::make_pair(a, b));
+            }
+            TopoDS_Shape gshape = BuildSegmentLines(lines);
+            if (!gshape.IsNull())
+            {
+                ++groundIdx;
+                shapes.push_back(gshape);
+                names.push_back("Ground #" + std::to_string(groundIdx));
+                ++groundCount;
+            }
+            else
+            {
+                std::cout << "提示：Ground 条目无有效线段，跳过" << std::endl;
+            }
+        }
+        else if (elem.contains("FaceInfo") && elem["FaceInfo"].is_array())
+        {
+            std::vector<std::pair<gp_Pnt, gp_Pnt> > lines;
+            for (size_t fi = 0; fi < elem["FaceInfo"].size(); ++fi)
+            {
+                const nlohmann::json& f = elem["FaceInfo"][fi];
+                if (!f.is_object() || !f.contains("start") || !f.contains("end"))
+                    continue;
+                gp_Pnt a, b;
+                if (!ParseJsonPointCI(f["start"], a, "FaceInfo.start") ||
+                    !ParseJsonPointCI(f["end"],   b, "FaceInfo.end"))
+                    continue;
+                lines.push_back(std::make_pair(a, b));
+            }
+            TopoDS_Shape fshape = BuildSegmentLines(lines);
+            if (!fshape.IsNull())
+            {
+                ++faceIdx;
+                shapes.push_back(fshape);
+                names.push_back("FaceInfo #" + std::to_string(faceIdx));
+                ++faceCount;
+            }
+            else
+            {
+                std::cout << "提示：FaceInfo 条目无有效线段，跳过" << std::endl;
+            }
+        }
+    }
+
+    if (!shapes.empty())
+    {
+        Bnd_Box totalBox;
+        for (size_t i = 0; i < shapes.size(); ++i)
+            BRepBndLib::Add(shapes[i], totalBox);
+        double xmin, ymin, zmin, xmax, ymax, zmax;
+        totalBox.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+        std::cout << "\n汇总：Cabinent=" << cabCount << " Prism=" << prismIdx
+                  << " Box=" << boxIdx << " Sweep=" << sweepIdx
+                  << " Ground=" << groundCount << " FaceInfo=" << faceCount
+                  << " 成功=" << okCount << " 失败=" << failCount
+                  << " 输出对象=" << shapes.size()
+                  << " 整体范围 X[" << xmin << "," << xmax << "] Y[" << ymin << "," << ymax
+                  << "] Z[" << zmin << "," << zmax << "]" << std::endl;
+    }
+    else
+    {
+        std::cout << "\n汇总：未生成任何对象" << std::endl;
+    }
 
     return failCount == 0 ? 0 : -1;
 }

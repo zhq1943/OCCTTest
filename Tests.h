@@ -225,6 +225,13 @@ int JsonBoxTest(const char* file, std::vector<TopoDS_Shape>& boxShapes,
                 std::vector<TopoDS_Shape>& groupBoxes,
                 std::vector<TopoDS_Shape>& groundLines,
                 std::vector<TopoDS_Shape>& faceLines);
+
+// 新 test6.txt（Cabinent/Children 多层 JSON）解析与建模。
+// 递归遍历每个 Cabinent 下所有 Children 组内的节点：Prism/Box/Sweep 各生成一个实体，
+// Component/Polymorphism 仅作为容器继续下钻；Ground/FaceInfo 按顶层条目各生成一组 3D 线段。
+// 所有结果依次追加到 shapes，对象名并行追加到 names（取 ParamTable.Name，缺失时按类型兜底）。
+int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
+                    std::vector<std::string>& names);
 int ShapeClassTest();
 int CombineBoxTest();
 int ExpandBoxTest();
