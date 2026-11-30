@@ -4309,7 +4309,8 @@ static TopoDS_Shape BuildSegmentLines(const std::vector<std::pair<gp_Pnt, gp_Pnt
 //           "BoxSize":{X,Y,Z},"MinimumPoint":{X,Y,Z},"PlaneInfo":{..}}}
 // 处理：复用 LoadJsonWireItems 解析 Box 条目 -> 由"最小角点 + 三正交方向 + 三向尺寸"
 //       构造 gp_Ax2，再用 BRepPrimAPI_MakeBox 生成 OCCT 原生 box 实体
-//       -> 拓扑/体积/包围盒断言 -> 汇总为 Compound 供 main.cpp 在视图中显示。
+//       -> 拓扑/体积/包围盒断言 -> 每个 box 作为独立实体输出到 boxShapes
+//       （不合并为 Compound，main.cpp 逐个送入视图，便于单独拾取/高亮）。
 // 带 PlaneInfo 的 Box 额外按其法向在对应面上生成交叉线（crossShapes 输出，
 // 由 main.cpp 以红色线框叠加显示）；同时按 JSON 顺序从 1 编号，编号文字锚点
 // 定位到各 box 自身 Y 正方向（BoxDirY）对应面的中心外侧（numberLabels 输出，
@@ -4322,7 +4323,7 @@ static TopoDS_Shape BuildSegmentLines(const std::vector<std::pair<gp_Pnt, gp_Pnt
 // 分别以红色 / 黄色线框显示）。
 // 返回：0 = 全部成功；-1 = 解析失败或存在建模失败条目。
 // ============================================================================
-int JsonBoxTest(const char* file, TopoDS_Shape& resultModel,
+int JsonBoxTest(const char* file, std::vector<TopoDS_Shape>& boxShapes,
                 std::vector<TopoDS_Shape>& crossShapes,
                 std::vector<TextViewLabel>& numberLabels,
                 std::vector<TopoDS_Shape>& groupBoxes,
@@ -4330,7 +4331,7 @@ int JsonBoxTest(const char* file, TopoDS_Shape& resultModel,
                 std::vector<TopoDS_Shape>& faceLines)
 {
     std::cout << "\n--- JSON 包围盒测试（文件: " << file << "）---" << std::endl;
-    resultModel = TopoDS_Shape();
+    boxShapes.clear();
     crossShapes.clear();
     numberLabels.clear();
     groupBoxes.clear();
@@ -4344,10 +4345,7 @@ int JsonBoxTest(const char* file, TopoDS_Shape& resultModel,
 
     //1.1 分组
     CAlgorithm::GroupBoxByLDir(items);
-    // 2. 逐条生成 OCCT box 实体并汇总
-    BRep_Builder builder;
-    TopoDS_Compound compound;
-    builder.MakeCompound(compound);
+    // 2. 逐条生成 OCCT box 实体（每个 box 单独输出，不合并为 Compound）
 
     int boxCount = 0, okCount = 0, failCount = 0, skipCount = 0;
 
@@ -4484,7 +4482,7 @@ int JsonBoxTest(const char* file, TopoDS_Shape& resultModel,
                   << " X[" << axmin << "," << axmax << "] Y[" << aymin << "," << aymax
                   << "] Z[" << azmin << "," << azmax << "]" << std::endl;
 
-        builder.Add(compound, solid);
+        boxShapes.push_back(solid);
         ++okCount;
 
         // 按组收集，供后续计算各组总 box（组坐标系取组内首个成功 box）
@@ -4545,10 +4543,10 @@ int JsonBoxTest(const char* file, TopoDS_Shape& resultModel,
         std::cout << "错误：没有任何 Box 成功生成" << std::endl;
         return -1;
     }
-    resultModel = compound;
 
     Bnd_Box totalBox;
-    BRepBndLib::Add(compound, totalBox);
+    for (size_t i = 0; i < boxShapes.size(); ++i)
+        BRepBndLib::Add(boxShapes[i], totalBox);
     double xmin, ymin, zmin, xmax, ymax, zmax;
     totalBox.Get(xmin, ymin, zmin, xmax, ymax, zmax);
     std::cout << "\n汇总：Box=" << boxCount << " 成功=" << okCount << " 失败=" << failCount

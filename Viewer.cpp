@@ -232,6 +232,12 @@ void COCCTViewer::DisplayShapeDashed(const TopoDS_Shape& shape, const Quantity_C
     Handle(Prs3d_LineAspect) dashAspect = new Prs3d_LineAspect(color, Aspect_TOL_DASH, lineWidth);
     aisShape->Attributes()->SetFaceBoundaryAspect(dashAspect);  // 面边界改为虚线
     m_context->Display(aisShape, Standard_False);
+
+    // 拾取只响应虚线边框（真实棱边）：先关掉默认的整形状选择模式（0，含面），
+    // 再只激活棱边选择模式（2），透明面不参与命中检测。
+    m_context->Deactivate(aisShape);
+    m_context->Activate(aisShape, AIS_Shape::SelectionMode(TopAbs_EDGE));
+
     m_displayed.push_back(aisShape);
 
     char autoName[64] = {};

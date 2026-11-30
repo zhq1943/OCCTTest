@@ -219,7 +219,7 @@ int LineSweepDXFTest();
 int UnorderedPathSweepDXFTest();
 int JsonWireSweepTest(const char* file, TopoDS_Shape& resultModel);
 int JsonWireTest2(const char* file, TopoDS_Shape& resultModel);
-int JsonBoxTest(const char* file, TopoDS_Shape& resultModel,
+int JsonBoxTest(const char* file, std::vector<TopoDS_Shape>& boxShapes,
                 std::vector<TopoDS_Shape>& crossShapes,
                 std::vector<TextViewLabel>& numberLabels,
                 std::vector<TopoDS_Shape>& groupBoxes,

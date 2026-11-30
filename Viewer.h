@@ -55,7 +55,7 @@ public:
     void DisplayShape(const TopoDS_Shape& shape, const Quantity_Color& color,
                       AIS_DisplayMode mode = AIS_Shaded, const char* name = NULL);
     void DisplayShapes(const std::vector<TopoDS_Shape>& shapes);
-    // 透明实体 + 虚线边框：面全透明不可见，仅以虚线绘制面边界
+    // 透明实体 + 虚线边框：面全透明不可见，仅以虚线绘制面边界；拾取只响应棱边（边框），透明面不响应
     void DisplayShapeDashed(const TopoDS_Shape& shape, const Quantity_Color& color,
                             double transparency = 1.0, double lineWidth = 2.0,
                             const char* name = NULL);

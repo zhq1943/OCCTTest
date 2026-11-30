@@ -62,15 +62,15 @@ int main()
         }
     }
 
-    // JSON 包围盒测试（test6.txt：数组内 {"Box":{...}}，逐条生成 OCCT box 实体并汇总；
+    // JSON 包围盒测试（test6.txt：数组内 {"Box":{...}}，逐条生成 OCCT box 实体，每个 box 独立显示；
     // 带 PlaneInfo 的 Box 额外输出对应面上的交叉线，并输出按 JSON 顺序从 1 开始的编号标注）
     {
-        TopoDS_Shape jsonBoxModel;
-        JsonBoxTest("test6.txt", jsonBoxModel, boxCrossShapes, boxNumberLabels, boxGroupShapes,
+        std::vector<TopoDS_Shape> jsonBoxShapes;
+        JsonBoxTest("test6.txt", jsonBoxShapes, boxCrossShapes, boxNumberLabels, boxGroupShapes,
                     groundLines, faceLines);
-        if (!jsonBoxModel.IsNull())
+        for (size_t i = 0; i < jsonBoxShapes.size(); ++i)
         {
-            viewShapes.push_back(jsonBoxModel);
+            viewShapes.push_back(jsonBoxShapes[i]);
         }
     }
 
