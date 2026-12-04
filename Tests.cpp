@@ -77,6 +77,7 @@
 #include <TopoDS_Compound.hxx>
 #include <BRep_Builder.hxx>
 #include <nlohmann/json.hpp>
+#include "hpdf.h"
 
 #include "dl_dxf.h"
 #include "dl_creationadapter.h"
@@ -5528,4 +5529,256 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
     }
 
     return failCount == 0 ? 0 : -1;
+}
+
+// ============================================================================
+// 轴测图 PDF 输出（libharu）
+// ============================================================================
+
+// 将轴测投影得到的 2D 折线写入 PDF：
+//   A3 横向、自动等比缩放并居中、黑色细线，左上角标题，左下角统计信息。
+// 折线坐标来自 HLR 投影（视图空间 X/Y，Y 向上），与 PDF 坐标系方向一致，
+// 因此无需翻转 Y，直接线性映射即可。
+static bool WriteAxonometricPolylinesToPDF(const std::vector<ProjectedPolyline2D>& polylines,
+                                           const char* file,
+                                           const char* title)
+{
+    if (file == NULL || file[0] == '\0')
+    {
+        std::cout << "PDF 输出失败：文件名为空" << std::endl;
+        return false;
+    }
+
+    // 1. 统计投影包围盒与线段数（所有折线顶点均参与）
+    double minX = 1.0e300, minY = 1.0e300, maxX = -1.0e300, maxY = -1.0e300;
+    int segCount = 0;
+    int polyCount = 0;
+    for (const auto& pl : polylines)
+    {
+        if (pl.points.empty())
+            continue;
+        for (size_t i = 0; i < pl.points.size(); ++i)
+        {
+            const gp_Pnt2d& p = pl.points[i];
+            if (p.X() < minX) minX = p.X();
+            if (p.X() > maxX) maxX = p.X();
+            if (p.Y() < minY) minY = p.Y();
+            if (p.Y() > maxY) maxY = p.Y();
+        }
+        if (pl.points.size() >= 2)
+        {
+            segCount += static_cast<int>(pl.points.size()) - 1;
+            ++polyCount;
+        }
+    }
+    if (minX > maxX || minY > maxY || polyCount == 0)
+    {
+        std::cout << "PDF 输出失败：投影结果为空" << std::endl;
+        return false;
+    }
+
+    const double modelW = maxX - minX;
+    const double modelH = maxY - minY;
+
+    // 2. 创建文档与页面（A3 横向），计算等比缩放与居中偏移
+    HPDF_Doc pdf = HPDF_New(NULL, NULL);
+    if (pdf == NULL)
+    {
+        std::cout << "PDF 输出失败：HPDF_New 创建文档失败" << std::endl;
+        return false;
+    }
+
+    bool ok = false;
+    HPDF_Page page = HPDF_AddPage(pdf);
+    if (page != NULL)
+    {
+        HPDF_Page_SetSize(page, HPDF_PAGE_SIZE_A3, HPDF_PAGE_LANDSCAPE);
+
+        const double pageW = HPDF_Page_GetWidth(page);
+        const double pageH = HPDF_Page_GetHeight(page);
+        const double margin = 25.0;     // 页边距（pt）
+        const double titleH = 22.0;     // 顶部标题预留高度（pt）
+        const double usableW = pageW - 2.0 * margin;
+        const double usableH = pageH - 2.0 * margin - titleH;
+
+        const double scale = std::min(usableW / std::max(modelW, 1.0e-9),
+                                      usableH / std::max(modelH, 1.0e-9));
+        const double ox = margin + (usableW - modelW * scale) * 0.5 - minX * scale;
+        const double oy = margin + (usableH - modelH * scale) * 0.5 - minY * scale;
+
+        // 3. 绘制全部可见边（黑色 0.3pt 细线，先构建路径再统一描边）
+        HPDF_Page_SetLineWidth(page, 0.3);
+        HPDF_Page_SetRGBStroke(page, 0.0, 0.0, 0.0);
+
+        int drawnPoly = 0;
+        int drawnSeg = 0;
+        for (const auto& pl : polylines)
+        {
+            if (pl.points.size() < 2)
+                continue;
+            bool started = false;
+            for (size_t i = 1; i < pl.points.size(); ++i)
+            {
+                const gp_Pnt2d& a = pl.points[i - 1];
+                const gp_Pnt2d& b = pl.points[i];
+                if (a.Distance(b) < 1.0e-9)
+                    continue;
+                if (!started)
+                {
+                    HPDF_Page_MoveTo(page, ox + a.X() * scale, oy + a.Y() * scale);
+                    started = true;
+                }
+                HPDF_Page_LineTo(page, ox + b.X() * scale, oy + b.Y() * scale);
+                ++drawnSeg;
+            }
+            if (started)
+                ++drawnPoly;
+        }
+        HPDF_Page_Stroke(page);
+
+        // 4. 标题与统计信息（中文输出）：
+        //    中文需要 Unicode 编码 + 含中文字形的 TrueType 字体，这里嵌入系统黑体(SimHei)，
+        //    保证 PDF 在任意阅读器中显示中文，不依赖阅读器本地字体；
+        //    找不到中文字体时回退 Helvetica（仅 ASCII 文本）。
+        HPDF_UseUTFEncodings(pdf);
+        HPDF_Font font = NULL;
+        bool cjkOk = false;
+        {
+            char winDir[MAX_PATH] = { 0 };
+            if (GetWindowsDirectoryA(winDir, MAX_PATH) > 0)
+            {
+                const char* candidates[] = { "simhei.ttf", "simsun.ttc", "simfang.ttf", "msyh.ttc" };
+                for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && !cjkOk; ++i)
+                {
+                    const std::string fontPath = std::string(winDir) + "\\Fonts\\" + candidates[i];
+                    if (GetFileAttributesA(fontPath.c_str()) == INVALID_FILE_ATTRIBUTES)
+                        continue;
+                    const char* loadedName = HPDF_LoadTTFontFromFile(pdf, fontPath.c_str(), HPDF_TRUE);
+                    if (loadedName == NULL)
+                        continue;
+                    font = HPDF_GetFont(pdf, loadedName, "UTF-8");
+                    if (font != NULL)
+                    {
+                        cjkOk = true;
+                        std::cout << "PDF 中文字体已嵌入: " << fontPath << std::endl;
+                    }
+                }
+            }
+        }
+        if (font == NULL)
+        {
+            font = HPDF_GetFont(pdf, "Helvetica", NULL);
+            std::cout << "提示：未找到可用中文字体，PDF 文字回退为 Helvetica（仅 ASCII）" << std::endl;
+        }
+
+        if (font != NULL)
+        {
+            const char* drawTitle = cjkOk
+                ? ((title != NULL) ? title : u8"轴测图")
+                : ((title != NULL) ? title : "Axonometric View");
+
+            HPDF_Page_SetRGBFill(page, 0.0, 0.0, 0.0);
+            HPDF_Page_SetFontAndSize(page, font, 12.0);
+            HPDF_Page_BeginText(page);
+            HPDF_Page_TextOut(page, margin, pageH - margin - 4.0, drawTitle);
+            HPDF_Page_EndText(page);
+
+            char info[192];
+            if (cjkOk)
+            {
+                snprintf(info, sizeof(info),
+                         u8"等轴测投影（已消隐）：折线 %d 条，线段 %d 条，绘图比例 1:%.2f",
+                         drawnPoly, drawnSeg, 1.0 / scale);
+            }
+            else
+            {
+                snprintf(info, sizeof(info),
+                         "Isometric projection, hidden lines removed. Polylines: %d, segments: %d",
+                         drawnPoly, drawnSeg);
+            }
+            HPDF_Page_SetFontAndSize(page, font, 8.0);
+            HPDF_Page_BeginText(page);
+            HPDF_Page_TextOut(page, margin, margin - 14.0, info);
+            HPDF_Page_EndText(page);
+        }
+
+        ok = true;
+
+        std::cout << "PDF 页面与曲线写入完成：折线=" << drawnPoly
+                  << "，线段=" << drawnSeg
+                  << "，页面 A3 横向，缩放=" << scale
+                  << "，模型范围 " << modelW << " x " << modelH << std::endl;
+    }
+    else
+    {
+        std::cout << "PDF 输出失败：HPDF_AddPage 创建页面失败" << std::endl;
+    }
+
+    if (ok)
+    {
+        if (HPDF_SaveToFile(pdf, file) != HPDF_OK)
+        {
+            std::cout << "PDF 输出失败：HPDF_SaveToFile 写入失败: " << file << std::endl;
+            ok = false;
+        }
+        else
+        {
+            std::cout << "PDF 已保存: " << file << std::endl;
+        }
+    }
+
+    HPDF_Free(pdf);
+    return ok;
+}
+
+// test6.txt 轴测图 PDF 测试：读取 Cabinet 多层 JSON -> 建模 -> HLR 消隐轴测投影 ->
+// libharu 输出 A3 横向 PDF。建模结果可通过 outShapes/outNames 回传复用。
+int CabinetAxonometricPdfTest(const char* file, const char* pdfFile,
+                              std::vector<TopoDS_Shape>* outShapes,
+                              std::vector<std::string>* outNames)
+{
+    std::cout << "\n--- test6 轴测图 PDF 测试（libharu，文件: "
+              << (file ? file : "(null)") << "）---" << std::endl;
+    if (file == NULL || pdfFile == NULL || pdfFile[0] == '\0')
+    {
+        std::cout << "参数错误：输入文件或 PDF 输出路径为空" << std::endl;
+        return -1;
+    }
+
+    // 1. 读取 test6.txt 并建模（复用现有 Cabinet 递归解析逻辑）
+    std::vector<TopoDS_Shape> shapes;
+    std::vector<std::string> names;
+    const int buildRet = JsonCabinetTest(file, shapes, names);
+    if (shapes.empty())
+    {
+        std::cout << "错误：未生成任何可投影对象" << std::endl;
+        return -1;
+    }
+    if (buildRet != 0)
+        std::cout << "提示：存在建模失败条目，仅对成功对象生成轴测图" << std::endl;
+
+    // 2. 等轴测 HLR 投影：视线(1,1,1)，屏幕上方向(0,0,1)，输出消隐后的可见边折线
+    const gp_Dir viewDir(1.0, 1.0, 1.0);
+    const gp_Dir viewUp(0.0, 0.0, 1.0);
+    std::vector<ProjectedPolyline2D> polylines;
+    if (!ProjectBoxSetTo2DCurves(shapes, viewDir, viewUp, polylines))
+    {
+        std::cout << "错误：轴测投影失败" << std::endl;
+        return -1;
+    }
+
+    // 3. libharu 输出 PDF（标题使用中文，验证中文嵌入与显示）
+    if (!WriteAxonometricPolylinesToPDF(polylines, pdfFile, u8"test6.txt 橱柜轴测图（等轴测，已消隐）"))
+    {
+        std::cout << "错误：PDF 输出失败" << std::endl;
+        return -1;
+    }
+
+    if (outShapes != NULL)
+        *outShapes = shapes;
+    if (outNames != NULL)
+        *outNames = names;
+
+    std::cout << "test6 轴测图 PDF 测试通过！" << std::endl;
+    return 0;
 }

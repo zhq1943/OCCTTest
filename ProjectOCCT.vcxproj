@@ -59,7 +59,7 @@
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>_CONSOLE;DXFLIB_DLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>.\include;.\include\dxflib;.\thirdpart\imgui;.\thirdpart\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>.\include;.\include\dxflib;.\thirdpart\imgui;.\thirdpart\imgui\backends;.\thirdpart\libharu\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
     </ClCompile>
@@ -80,7 +80,7 @@
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>NDEBUG;_CONSOLE;DXFLIB_DLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>.\include;.\include\dxflib;.\thirdpart\imgui;.\thirdpart\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>.\include;.\include\dxflib;.\thirdpart\imgui;.\thirdpart\imgui\backends;.\thirdpart\libharu\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <ConformanceMode>true</ConformanceMode>
       <Optimization>Disabled</Optimization>
     </ClCompile>
@@ -107,6 +107,66 @@
     <ClCompile Include="thirdpart\imgui\imgui_widgets.cpp" />
     <ClCompile Include="thirdpart\imgui\backends\imgui_impl_win32.cpp" />
     <ClCompile Include="thirdpart\imgui\backends\imgui_impl_opengl3.cpp" />
+    <!-- libharu：PDF 生成库，源码随项目一起编译，保证项目可整体迁移 -->
+    <ClCompile Include="thirdpart\libharu\src\hpdf_3dmeasure.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_annotation.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_array.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_binary.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_boolean.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_catalog.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_destination.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_dict.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_direct.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_doc.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_doc_png.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_encoder.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_encoder_cns.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_encoder_cnt.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_encoder_jp.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_encoder_kr.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_encoder_utf.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_encrypt.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_encryptdict.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_error.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_exdata.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_ext_gstate.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_font.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_fontdef.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_fontdef_base14.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_fontdef_cid.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_fontdef_cns.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_fontdef_cnt.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_fontdef_jp.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_fontdef_kr.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_fontdef_tt.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_fontdef_type1.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_font_cid.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_font_tt.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_font_type1.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_gstate.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_image.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_image_ccitt.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_image_png.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_info.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_list.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_mmgr.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_name.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_namedict.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_null.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_number.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_objects.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_outline.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_pages.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_page_label.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_page_operator.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_pdfa.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_real.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_shading.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_streams.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_string.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_u3d.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_utils.c" />
+    <ClCompile Include="thirdpart\libharu\src\hpdf_xref.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Algorithm.h" />

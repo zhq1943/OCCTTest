@@ -79,6 +79,9 @@ int main()
     std::vector<std::string> cabinetNames;
     JsonCabinetTest("test6.txt", cabinetShapes, cabinetNames);
 
+    // 轴测图 PDF 测试（libharu）已屏蔽；需要输出 cabinet_axonometric.pdf 时取消下面注释
+    // CabinetAxonometricPdfTest("test6.txt", "cabinet_axonometric.pdf", &cabinetShapes, &cabinetNames);
+
     // Shape 类定义测试（Shape.h：任意方向 Box/Prism/Sweep 经 Get 接口取数建模）
     ShapeClassTest();
 

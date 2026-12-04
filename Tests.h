@@ -235,3 +235,10 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
 int ShapeClassTest();
 int CombineBoxTest();
 int ExpandBoxTest();
+
+// test6.txt 轴测图 PDF 测试（libharu）：读取 Cabinet 多层 JSON 并建模，做等轴测 HLR 消隐投影，
+// 将可见边折线按比例缩放写入 A3 横向 PDF。
+// outShapes/outNames 可选：非空时回传建模结果（含名称），供主程序视图显示复用，避免重复建模。
+int CabinetAxonometricPdfTest(const char* file, const char* pdfFile,
+                              std::vector<TopoDS_Shape>* outShapes = NULL,
+                              std::vector<std::string>* outNames = NULL);
