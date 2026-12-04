@@ -70,6 +70,9 @@ public:
     void SetDisplayModeAll(AIS_DisplayMode mode);       // 切换全部对象显示模式
     void SetOrientation(V3d_TypeOfOrientation orient);  // 设置标准视图方向
 
+    // 设置"图纸 -> 轴测图"导出使用的模型集合（不入视图，仅供菜单导出）
+    void SetAxonometricShapes(const std::vector<TopoDS_Shape>& shapes);
+
     // 进入模态消息循环，直到窗口关闭；返回后窗口与视图资源已释放
     int Run();
 
@@ -84,6 +87,9 @@ private:
     bool createWindow(int width, int height, const char* title);
     bool initOCCT();
     void destroy();
+
+    void createMenu();                              // 创建窗口菜单栏（图纸 -> 轴测图）
+    void onExportAxonometric();                     // 保存对话框 + 轴测图导出
 
     // ---- ImGui 覆盖层（属性页） ----
     void initImGui();                               // 首次渲染时延迟初始化（需 GL 上下文就绪）
@@ -108,6 +114,7 @@ private:
 
 private:
     HWND m_hWnd;                                 // Win32 窗口句柄
+    HMENU m_hMenu;                               // 窗口菜单栏
 
     Handle(Aspect_DisplayConnection) m_display;  // 显示连接（Windows 下为空句柄即可）
     Handle(OpenGl_GraphicDriver)     m_driver;   // OpenGL 图形驱动
@@ -118,6 +125,7 @@ private:
 
     std::vector<Handle(AIS_Shape)>   m_displayed;// 已显示的模型对象
     std::map<const AIS_InteractiveObject*, std::string> m_names; // 对象名称（属性页显示）
+    std::vector<TopoDS_Shape>        m_axonometricShapes; // 轴测图导出模型
 
     bool m_imguiReady;                           // ImGui 是否已初始化
     bool m_lDown;                                // 左键按下（旋转 / 单击选中）

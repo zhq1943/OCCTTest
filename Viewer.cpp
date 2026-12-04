@@ -1,4 +1,8 @@
 ﻿#include "Viewer.h"
+#include "Tests.h"      // ExportAxonometricDrawing（轴测图导出）
+
+#include <commdlg.h>    // GetSaveFileNameW（保存对话框）
+#include <string.h>     // _wcsicmp
 
 // ============================================================================
 // Viewer.cpp —— OCCT 可视化模块实现
@@ -38,11 +42,13 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 namespace
 {
     const wchar_t* kWndClassName = L"OCCTViewerWindow";
+    const UINT kCmdExportAxonometric = 40001;   // 菜单命令：图纸 -> 轴测图
 }
 
 // ----------------------------------------------------------------------------
 COCCTViewer::COCCTViewer()
     : m_hWnd(NULL)
+    , m_hMenu(NULL)
     , m_imguiReady(false)
     , m_lDown(false)
     , m_rDown(false)
@@ -110,9 +116,28 @@ bool COCCTViewer::createWindow(int width, int height, const char* title)
     }
 
     SetWindowLongPtrW(m_hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    createMenu();               // 菜单栏：图纸 -> 轴测图
     ShowWindow(m_hWnd, SW_SHOW);
     UpdateWindow(m_hWnd);
     return true;
+}
+
+// ----------------------------------------------------------------------------
+// 创建窗口菜单栏：一级菜单"图纸"，其下"轴测图"子项
+void COCCTViewer::createMenu()
+{
+    HMENU hBar = CreateMenu();
+    HMENU hDrawing = CreatePopupMenu();
+    if (hBar == NULL || hDrawing == NULL)
+    {
+        if (hBar != NULL) DestroyMenu(hBar);
+        if (hDrawing != NULL) DestroyMenu(hDrawing);
+        return;
+    }
+    AppendMenuW(hDrawing, MF_STRING, kCmdExportAxonometric, L"轴测图");
+    AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hDrawing), L"图纸");
+    m_hMenu = hBar;
+    SetMenu(m_hWnd, m_hMenu);
 }
 
 // ----------------------------------------------------------------------------
@@ -160,6 +185,16 @@ bool COCCTViewer::initOCCT()
 void COCCTViewer::destroy()
 {
     shutdownImGui();            // 需在 OCCT 视图/GL 上下文释放前销毁 ImGui 资源
+
+    if (m_hMenu != NULL)
+    {
+        if (m_hWnd != NULL)
+        {
+            SetMenu(m_hWnd, NULL);
+        }
+        DestroyMenu(m_hMenu);
+        m_hMenu = NULL;
+    }
 
     if (!m_view.IsNull())
     {
@@ -357,6 +392,81 @@ void COCCTViewer::SetOrientation(V3d_TypeOfOrientation orient)
 }
 
 // ----------------------------------------------------------------------------
+void COCCTViewer::SetAxonometricShapes(const std::vector<TopoDS_Shape>& shapes)
+{
+    m_axonometricShapes = shapes;
+}
+
+// ----------------------------------------------------------------------------
+// 图纸 -> 轴测图：弹出保存对话框选择路径/文件名/类型，按扩展名导出 PDF 或 DXF
+void COCCTViewer::onExportAxonometric()
+{
+    // 优先使用显式设置的模型；未设置时回退到当前视图中显示的拓扑形状
+    std::vector<TopoDS_Shape> shapes = m_axonometricShapes;
+    if (shapes.empty())
+    {
+        for (size_t i = 0; i < m_displayed.size(); ++i)
+        {
+            if (!m_displayed[i].IsNull() && !m_displayed[i]->Shape().IsNull())
+            {
+                shapes.push_back(m_displayed[i]->Shape());
+            }
+        }
+    }
+    if (shapes.empty())
+    {
+        MessageBoxW(m_hWnd, L"当前没有可导出的模型。", L"轴测图", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+
+    wchar_t file[MAX_PATH] = L"cabinet_axonometric";
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = m_hWnd;
+    ofn.lpstrFilter = L"PDF 文件 (*.pdf)\0*.pdf\0DXF 文件 (*.dxf)\0*.dxf\0";
+    ofn.lpstrFile   = file;
+    ofn.nMaxFile    = MAX_PATH;
+    ofn.lpstrDefExt = L"pdf";
+    ofn.nFilterIndex = 1;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn))
+    {
+        return;     // 用户取消
+    }
+
+    // 文件类型：优先取用户输入的扩展名，无扩展名时按所选过滤器补全
+    std::wstring wpath(file);
+    std::wstring ext;
+    const size_t dot = wpath.find_last_of(L'.');
+    if (dot != std::wstring::npos)
+    {
+        ext = wpath.substr(dot);
+    }
+    if (_wcsicmp(ext.c_str(), L".pdf") != 0 && _wcsicmp(ext.c_str(), L".dxf") != 0)
+    {
+        wpath += (ofn.nFilterIndex == 2) ? L".dxf" : L".pdf";
+    }
+
+    // 导出接口使用窄路径（dxflib/libharu 走系统代码页），按 ACP 转换
+    char pathA[MAX_PATH * 4] = {};
+    WideCharToMultiByte(CP_ACP, 0, wpath.c_str(), -1, pathA, (int)sizeof(pathA), NULL, NULL);
+
+    const int ret = ExportAxonometricDrawing(shapes, pathA, u8"橱柜轴测图（等轴测，已消隐）");
+
+    std::wstring msg;
+    if (ret == 0)
+    {
+        msg = L"轴测图已生成：\n" + wpath;
+        MessageBoxW(m_hWnd, msg.c_str(), L"轴测图", MB_ICONINFORMATION | MB_OK);
+    }
+    else
+    {
+        msg = L"轴测图生成失败：\n" + wpath;
+        MessageBoxW(m_hWnd, msg.c_str(), L"轴测图", MB_ICONERROR | MB_OK);
+    }
+}
+
+// ----------------------------------------------------------------------------
 // 消息循环：PeekMessage 取消息后立即渲染一帧（OCCT 场景 + ImGui 属性页），
 // 空闲时等待消息或最多 10ms，既保证交互响应又避免空转占满 CPU
 int COCCTViewer::Run()
@@ -416,6 +526,13 @@ LRESULT COCCTViewer::onMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
 
     switch (msg)
     {
+    case WM_COMMAND:
+        if (LOWORD(wParam) == kCmdExportAxonometric)
+        {
+            onExportAxonometric();
+            return 0;
+        }
+        break;
     case WM_PAINT:
     {
         // 画面由 Run() 循环统一渲染，这里只需校验重绘区域，避免闪烁

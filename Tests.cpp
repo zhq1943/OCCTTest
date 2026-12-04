@@ -5782,3 +5782,155 @@ int CabinetAxonometricPdfTest(const char* file, const char* pdfFile,
     std::cout << "test6 轴测图 PDF 测试通过！" << std::endl;
     return 0;
 }
+
+// ============================================================================
+// 轴测图 DXF 输出（dxflib）
+// ============================================================================
+
+// 将轴测投影折线写入 DXF（AC1015）：每条折线一个 POLYLINE，坐标直接使用视图
+// 空间 X/Y（与 PDF 共用同一 HLR 投影结果），不做长度过滤，保证大尺寸柜体
+// 的长边不会被误删；仅跳过点数不足的退化折线。
+static bool WriteAxonometricPolylinesToDXF(const std::vector<ProjectedPolyline2D>& polylines,
+                                           const char* file)
+{
+    if (file == NULL || file[0] == '\0')
+    {
+        std::cout << "DXF 输出失败：文件名为空" << std::endl;
+        return false;
+    }
+
+    DL_Dxf dxf;
+    DL_WriterA* dw = dxf.out(file, DL_Codes::AC1015);
+    if (dw == NULL)
+    {
+        std::cout << "DXF 输出失败：无法创建文件 " << file << std::endl;
+        return false;
+    }
+
+    dxf.writeHeader(*dw);
+    dw->sectionEnd();
+
+    dw->sectionTables();
+    dxf.writeVPort(*dw);
+
+    dw->tableLinetypes(1);
+    dxf.writeLinetype(*dw, DL_LinetypeData("CONTINUOUS", "Continuous", 0, 0, 0.0));
+    dw->tableEnd();
+
+    dw->tableLayers(1);
+    dxf.writeLayer(*dw, DL_LayerData("0", 0),
+                   DL_Attributes(std::string(""), DL_Codes::white, 100, "CONTINUOUS", 1.0));
+    dw->tableEnd();
+
+    dw->tableStyle(1);
+    dxf.writeStyle(*dw, DL_StyleData("standard", 0, 2.5, 1.0, 0.0, 0, 2.5, "txt", ""));
+    dw->tableEnd();
+
+    dxf.writeView(*dw);
+    dxf.writeUcs(*dw);
+
+    dw->tableAppid(1);
+    dxf.writeAppid(*dw, "ACAD");
+    dw->tableEnd();
+
+    dxf.writeDimStyle(*dw, 1, 1, 1, 1, 1);
+
+    dxf.writeBlockRecord(*dw);
+    dw->tableEnd();
+    dw->sectionEnd();
+
+    dw->sectionBlocks();
+    dxf.writeBlock(*dw, DL_BlockData("*Model_Space", 0, 0.0, 0.0, 0.0));
+    dxf.writeEndBlock(*dw, "*Model_Space");
+    dxf.writeBlock(*dw, DL_BlockData("*Paper_Space", 0, 0.0, 0.0, 0.0));
+    dxf.writeEndBlock(*dw, "*Paper_Space");
+    dxf.writeBlock(*dw, DL_BlockData("*Paper_Space0", 0, 0.0, 0.0, 0.0));
+    dxf.writeEndBlock(*dw, "*Paper_Space0");
+    dw->sectionEnd();
+
+    // 实体段：逐条写入可见边折线
+    dw->sectionEntities();
+    int polylineCount = 0;
+    int skippedCount = 0;
+    for (const auto& curve : polylines)
+    {
+        if (curve.points.size() < 2)
+        {
+            skippedCount++;
+            continue;
+        }
+
+        dxf.writePolyline(*dw,
+                          DL_PolylineData((int)curve.points.size(), 0, 0, 0),
+                          DL_Attributes("0", DL_Codes::white, -1, "BYLAYER", 1.0));
+        for (const auto& pt : curve.points)
+        {
+            dxf.writeVertex(*dw, DL_VertexData(pt.X(), pt.Y(), 0.0));
+        }
+        dxf.writePolylineEnd(*dw);
+        polylineCount++;
+    }
+    dw->sectionEnd();
+
+    dxf.writeObjects(*dw);
+    dxf.writeObjectsEnd(*dw);
+
+    dw->dxfEOF();
+    dw->close();
+    delete dw;
+
+    std::cout << "已写入 " << polylineCount << " 条 POLYLINE 到 DXF 文件: " << file
+              << "（跳过退化折线 " << skippedCount << " 条）" << std::endl;
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// 轴测图通用导出：复用 Cabinet 轴测图的 HLR 消隐投影，按扩展名选择 PDF / DXF 输出
+int ExportAxonometricDrawing(const std::vector<TopoDS_Shape>& shapes,
+                             const char* outFile,
+                             const char* title)
+{
+    if (outFile == NULL || outFile[0] == '\0')
+    {
+        std::cout << "轴测图导出失败：输出路径为空" << std::endl;
+        return -1;
+    }
+    if (shapes.empty())
+    {
+        std::cout << "轴测图导出失败：没有可投影的模型" << std::endl;
+        return -1;
+    }
+
+    // 输出类型：取文件扩展名（不区分大小写）
+    std::string path(outFile);
+    std::string ext;
+    const size_t dot = path.find_last_of('.');
+    if (dot != std::string::npos)
+    {
+        ext = path.substr(dot);
+        for (size_t i = 0; i < ext.size(); ++i)
+            ext[i] = (char)std::tolower((unsigned char)ext[i]);
+    }
+    if (ext != ".pdf" && ext != ".dxf")
+    {
+        std::cout << "轴测图导出失败：仅支持 .pdf / .dxf，当前文件: " << path << std::endl;
+        return -1;
+    }
+
+    // 等轴测 HLR 消隐投影（与 CabinetAxonometricPdfTest 完全一致）
+    const gp_Dir viewDir(1.0, 1.0, 1.0);
+    const gp_Dir viewUp(0.0, 0.0, 1.0);
+    std::vector<ProjectedPolyline2D> polylines;
+    if (!ProjectBoxSetTo2DCurves(shapes, viewDir, viewUp, polylines))
+    {
+        std::cout << "轴测图导出失败：HLR 投影未产生任何可见边" << std::endl;
+        return -1;
+    }
+
+    if (ext == ".dxf")
+        return WriteAxonometricPolylinesToDXF(polylines, outFile) ? 0 : -1;
+
+    return WriteAxonometricPolylinesToPDF(polylines, outFile,
+                                          (title != NULL) ? title : u8"轴测图（等轴测，已消隐）")
+               ? 0 : -1;
+}

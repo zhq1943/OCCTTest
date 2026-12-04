@@ -1,8 +1,29 @@
 ﻿#include "Tests.h"
 #include "Viewer.h"
 
-int main()
+int main(int argc, char** argv)
 {
+    // 自动化验证入口（不打开界面）：
+    //   ProjectOCCT.exe --axo-test <输入JSON> <输出PDF> <输出DXF>
+    // 按两种文件类型各导出一次，用于确认 PDF / DXF 生成链路正常。
+    if (argc >= 5 && std::string(argv[1]) == "--axo-test")
+    {
+        std::vector<TopoDS_Shape> testShapes;
+        std::vector<std::string> testNames;
+        JsonCabinetTest(argv[2], testShapes, testNames);
+        if (testShapes.empty())
+        {
+            std::cout << "轴测图导出验证失败：未生成任何模型" << std::endl;
+            return -1;
+        }
+        const char* title = u8"橱柜轴测图（等轴测，已消隐）";
+        const int retPdf = ExportAxonometricDrawing(testShapes, argv[3], title);
+        const int retDxf = ExportAxonometricDrawing(testShapes, argv[4], title);
+        std::cout << "轴测图导出验证：PDF=" << (retPdf == 0 ? "OK" : "FAIL")
+                  << " DXF=" << (retDxf == 0 ? "OK" : "FAIL") << std::endl;
+        return (retPdf == 0 && retDxf == 0) ? 0 : -1;
+    }
+
     OCCT_Test();
 
     // 带孔棱柱测试：BuildFaceWithHoles 生成带孔面 + MakePrism 拉伸成棱柱
@@ -101,6 +122,9 @@ int main()
         COCCTViewer viewer;
         if (viewer.Create(1280, 800, "OCCT 视图 - 测试模型"))
         {
+            // 菜单"图纸 -> 轴测图"导出所用的模型（Cabinet 解析结果）
+            viewer.SetAxonometricShapes(cabinetShapes);
+
             viewer.DisplayShapes(viewShapes);
             // 新结构模型：逐个显示并按名称区分线条/实体，名称进入属性页（ParamTable.Name）
             for (size_t i = 0; i < cabinetShapes.size(); ++i)

@@ -242,3 +242,12 @@ int ExpandBoxTest();
 int CabinetAxonometricPdfTest(const char* file, const char* pdfFile,
                               std::vector<TopoDS_Shape>* outShapes = NULL,
                               std::vector<std::string>* outNames = NULL);
+
+// 轴测图通用导出：对给定形状做等轴测 HLR 消隐投影（与 CabinetAxonometricPdfTest
+// 相同的视线/上方向与投影流程），再按输出文件扩展名写入：
+//   .pdf -> libharu（A3 横向、自动缩放居中）
+//   .dxf -> dxflib（投影坐标直接写入，一个可见边一条 POLYLINE）
+// 成功返回 0，失败返回 -1。title 仅用于 PDF 标题（可为 NULL）。
+int ExportAxonometricDrawing(const std::vector<TopoDS_Shape>& shapes,
+                             const char* outFile,
+                             const char* title = NULL);
