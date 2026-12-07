@@ -41,6 +41,20 @@
 #include <string>
 #include <vector>
 
+// 文件导入结果：成功 / 内容格式错误 / 未知文件类型
+enum class ImportResult
+{
+    Success,
+    FormatError,
+    UnknownType
+};
+
+// 按扩展名导入几何文件：txt/json 按 JSON 格式解析建模（参考 JsonCabinetTest）。
+// 成功时 shapes/names 非空且一一对应；失败时两者清空。
+ImportResult ImportGeometryFile(const char* path,
+                                std::vector<TopoDS_Shape>& shapes,
+                                std::vector<std::string>& names);
+
 class COCCTViewer
 {
 public:
@@ -88,7 +102,8 @@ private:
     bool initOCCT();
     void destroy();
 
-    void createMenu();                              // 创建窗口菜单栏（图纸 -> 轴测图）
+    void createMenu();                              // 创建窗口菜单栏（文件 -> 导入；图纸 -> 轴测图）
+    void onImport();                                // 打开对话框选择文件，按 JSON 导入并显示
     void onExportAxonometric();                     // 保存对话框 + 轴测图导出
 
     // ---- ImGui 覆盖层（属性页） ----

@@ -42,6 +42,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 namespace
 {
     const wchar_t* kWndClassName = L"OCCTViewerWindow";
+    const UINT kCmdImport          = 40002;   // 菜单命令：文件 -> 导入
     const UINT kCmdExportAxonometric = 40001;   // 菜单命令：图纸 -> 轴测图
 }
 
@@ -116,25 +117,29 @@ bool COCCTViewer::createWindow(int width, int height, const char* title)
     }
 
     SetWindowLongPtrW(m_hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-    createMenu();               // 菜单栏：图纸 -> 轴测图
+    createMenu();               // 菜单栏：文件 -> 导入；图纸 -> 轴测图
     ShowWindow(m_hWnd, SW_SHOW);
     UpdateWindow(m_hWnd);
     return true;
 }
 
 // ----------------------------------------------------------------------------
-// 创建窗口菜单栏：一级菜单"图纸"，其下"轴测图"子项
+// 创建窗口菜单栏："文件"（其下"导入"）在前，"图纸"（其下"轴测图"）在后
 void COCCTViewer::createMenu()
 {
     HMENU hBar = CreateMenu();
+    HMENU hFile = CreatePopupMenu();
     HMENU hDrawing = CreatePopupMenu();
-    if (hBar == NULL || hDrawing == NULL)
+    if (hBar == NULL || hFile == NULL || hDrawing == NULL)
     {
         if (hBar != NULL) DestroyMenu(hBar);
+        if (hFile != NULL) DestroyMenu(hFile);
         if (hDrawing != NULL) DestroyMenu(hDrawing);
         return;
     }
+    AppendMenuW(hFile, MF_STRING, kCmdImport, L"导入");
     AppendMenuW(hDrawing, MF_STRING, kCmdExportAxonometric, L"轴测图");
+    AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hFile), L"文件");
     AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hDrawing), L"图纸");
     m_hMenu = hBar;
     SetMenu(m_hWnd, m_hMenu);
@@ -398,6 +403,90 @@ void COCCTViewer::SetAxonometricShapes(const std::vector<TopoDS_Shape>& shapes)
 }
 
 // ----------------------------------------------------------------------------
+// 按扩展名导入几何文件：仅 txt/json 按 JSON 格式尝试建模（参考 JsonCabinetTest）。
+// 格式错误（解析失败/未生成任何对象）与未知类型分别返回对应状态。
+ImportResult ImportGeometryFile(const char* path,
+                                std::vector<TopoDS_Shape>& shapes,
+                                std::vector<std::string>& names)
+{
+    shapes.clear();
+    names.clear();
+    if (path == NULL || path[0] == '\0')
+    {
+        return ImportResult::FormatError;
+    }
+
+    const char* dot = strrchr(path, '.');
+    if (dot == NULL || (_stricmp(dot, ".txt") != 0 && _stricmp(dot, ".json") != 0))
+    {
+        return ImportResult::UnknownType;
+    }
+
+    if (JsonCabinetTest(path, shapes, names) != 0 || shapes.empty())
+    {
+        return ImportResult::FormatError;
+    }
+    return ImportResult::Success;
+}
+
+// ----------------------------------------------------------------------------
+// 文件 -> 导入：选择任意文件，txt/json 按 JSON 格式生成几何并显示
+void COCCTViewer::onImport()
+{
+    wchar_t file[MAX_PATH] = L"";
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = m_hWnd;
+    ofn.lpstrFilter = L"所有文件 (*.*)\0*.*\0文本/JSON 文件 (*.txt;*.json)\0*.txt;*.json\0";
+    ofn.lpstrFile   = file;
+    ofn.nMaxFile    = MAX_PATH;
+    ofn.nFilterIndex = 1;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn))
+    {
+        return;     // 用户取消
+    }
+
+    // 导入接口使用窄路径（文件读取走系统代码页），按 ACP 转换
+    char pathA[MAX_PATH * 4] = {};
+    WideCharToMultiByte(CP_ACP, 0, file, -1, pathA, (int)sizeof(pathA), NULL, NULL);
+
+    std::vector<TopoDS_Shape> shapes;
+    std::vector<std::string> names;
+    const ImportResult result = ImportGeometryFile(pathA, shapes, names);
+    if (result == ImportResult::UnknownType)
+    {
+        MessageBoxW(m_hWnd, L"未知文件类型，导入失败", L"导入", MB_ICONERROR | MB_OK);
+        return;
+    }
+    if (result != ImportResult::Success)
+    {
+        MessageBoxW(m_hWnd, L"导入失败", L"导入", MB_ICONERROR | MB_OK);
+        return;
+    }
+
+    // 清空旧的几何数据，只保留本次导入结果
+    RemoveAll();
+    SetAxonometricShapes(shapes);
+
+    // 与主程序一致的显示规则：Ground/FaceInfo 线框，其余实体着色；名称进入属性页
+    for (size_t i = 0; i < shapes.size(); ++i)
+    {
+        const std::string& nm = (i < names.size()) ? names[i] : std::string();
+        const bool isGround = (nm.size() >= 6 && nm.compare(0, 6, "Ground") == 0);
+        const bool isFace   = (nm.size() >= 8 && nm.compare(0, 8, "FaceInfo") == 0);
+        const char* namePtr = nm.empty() ? NULL : nm.c_str();
+        if (isGround)
+            DisplayShape(shapes[i], Quantity_Color(Quantity_NOC_RED), AIS_WireFrame, namePtr);
+        else if (isFace)
+            DisplayShape(shapes[i], Quantity_Color(Quantity_NOC_YELLOW), AIS_WireFrame, namePtr);
+        else
+            DisplayShape(shapes[i], Quantity_Color(Quantity_NOC_STEELBLUE), AIS_Shaded, namePtr);
+    }
+    FitAll();
+}
+
+// ----------------------------------------------------------------------------
 // 图纸 -> 轴测图：弹出保存对话框选择路径/文件名/类型，按扩展名导出 PDF 或 DXF
 void COCCTViewer::onExportAxonometric()
 {
@@ -527,6 +616,11 @@ LRESULT COCCTViewer::onMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
     switch (msg)
     {
     case WM_COMMAND:
+        if (LOWORD(wParam) == kCmdImport)
+        {
+            onImport();
+            return 0;
+        }
         if (LOWORD(wParam) == kCmdExportAxonometric)
         {
             onExportAxonometric();

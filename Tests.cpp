@@ -5427,11 +5427,15 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
         if (!elem.is_object())
             continue;
 
-        if (elem.contains("Cabinent") && elem["Cabinent"].is_array())
+        // 兼容两种键名：既有数据拼写为 "Cabinent"，新数据为 "Cabinet"
+        const bool hasCabinent = elem.contains("Cabinent") && elem["Cabinent"].is_array();
+        const bool hasCabinet  = elem.contains("Cabinet")  && elem["Cabinet"].is_array();
+        if (hasCabinent || hasCabinet)
         {
-            for (size_t ci = 0; ci < elem["Cabinent"].size(); ++ci)
+            const nlohmann::json& cabs = hasCabinent ? elem["Cabinent"] : elem["Cabinet"];
+            for (size_t ci = 0; ci < cabs.size(); ++ci)
             {
-                const nlohmann::json& cab = elem["Cabinent"][ci];
+                const nlohmann::json& cab = cabs[ci];
                 if (!cab.is_object())
                     continue;
                 ++cabCount;

@@ -4,6 +4,30 @@
 int main(int argc, char** argv)
 {
     // 自动化验证入口（不打开界面）：
+    //   ProjectOCCT.exe --import-test <文件>
+    // 按与"文件 -> 导入"相同的逻辑判断文件类型并尝试 JSON 导入。
+    if (argc >= 3 && std::string(argv[1]) == "--import-test")
+    {
+        std::vector<TopoDS_Shape> importShapes;
+        std::vector<std::string> importNames;
+        const ImportResult r = ImportGeometryFile(argv[2], importShapes, importNames);
+        if (r == ImportResult::Success)
+        {
+            std::cout << "导入成功：生成对象数=" << importShapes.size() << std::endl;
+            return 0;
+        }
+        if (r == ImportResult::UnknownType)
+        {
+            std::cout << "未知文件类型，导入失败" << std::endl;
+        }
+        else
+        {
+            std::cout << "导入失败" << std::endl;
+        }
+        return -1;
+    }
+
+    // 自动化验证入口（不打开界面）：
     //   ProjectOCCT.exe --axo-test <输入JSON> <输出PDF> <输出DXF>
     // 按两种文件类型各导出一次，用于确认 PDF / DXF 生成链路正常。
     if (argc >= 5 && std::string(argv[1]) == "--axo-test")
