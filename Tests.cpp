@@ -5938,3 +5938,115 @@ int ExportAxonometricDrawing(const std::vector<TopoDS_Shape>& shapes,
                                           (title != NULL) ? title : u8"轴测图（等轴测，已消隐）")
                ? 0 : -1;
 }
+
+int TestBoxMoveAlgo(const char* file) {
+    //加载txt文件，用json库解析,填充vector集合
+    std::vector<TxtBoxInfo> vecTxtBoxInfo;
+    std::ifstream fin(file, std::ios::binary);
+    if (!fin.is_open())
+    {
+        std::cout << "错误：无法打开Box数据文件: " << file << std::endl;
+        return -1;
+    }
+
+    std::stringstream ss;
+    ss << fin.rdbuf();
+    if (fin.bad())
+    {
+        std::cout << "错误：Box数据文件读取失败: " << file << std::endl;
+        return -1;
+    }
+
+    std::string text = ss.str();
+    if (text.size() >= 3 &&
+        (unsigned char)text[0] == 0xEF &&
+        (unsigned char)text[1] == 0xBB &&
+        (unsigned char)text[2] == 0xBF)
+    {
+        text.erase(0, 3);
+    }
+
+    try
+    {
+        const nlohmann::json root = nlohmann::json::parse(text);
+        if (!root.is_array())
+        {
+            std::cout << "错误：Box数据JSON顶层必须是数组" << std::endl;
+            return -1;
+        }
+
+        vecTxtBoxInfo.reserve(root.size());
+        for (size_t i = 0; i < root.size(); ++i)
+        {
+            const nlohmann::json& item = root[i];
+            if (!item.contains("ObjectID") || !item.contains("MaxPoint") ||
+                !item.contains("MinPoint"))
+            {
+                std::cout << "错误：第" << (i + 1)
+                          << "条Box数据缺少ObjectID/MaxPoint/MinPoint" << std::endl;
+                return -1;
+            }
+
+            gp_Pnt maxPoint;
+            gp_Pnt minPoint;
+            if (!ParseJsonPointCI(item["MaxPoint"], maxPoint, "MaxPoint") ||
+                !ParseJsonPointCI(item["MinPoint"], minPoint, "MinPoint"))
+            {
+                std::cout << "错误：第" << (i + 1) << "条Box数据坐标非法" << std::endl;
+                return -1;
+            }
+
+            TxtBoxInfo boxInfo;
+            boxInfo.mID = item["ObjectID"].get<LONG>();
+            boxInfo.mMax = gp_Vec3f(static_cast<float>(maxPoint.X()),
+                                    static_cast<float>(maxPoint.Y()),
+                                    static_cast<float>(maxPoint.Z()));
+            boxInfo.mMin = gp_Vec3f(static_cast<float>(minPoint.X()),
+                                    static_cast<float>(minPoint.Y()),
+                                    static_cast<float>(minPoint.Z()));
+            vecTxtBoxInfo.push_back(boxInfo);
+        }
+    }
+    catch (const std::exception& e)
+    {
+        std::cout << "错误：Box数据JSON解析失败: " << e.what() << std::endl;
+        return -1;
+    }
+
+    //调用函数测试偏移box去除重复
+    CAlgorithm::MoveBoxNoCrossed(vecTxtBoxInfo);
+
+    //输出调试信息所有box应该不重叠
+    std::cout << "\n--- Box偏移去重叠测试，共" << vecTxtBoxInfo.size() << "个 ---" << std::endl;
+    for (size_t i = 0; i < vecTxtBoxInfo.size(); ++i)
+    {
+        const TxtBoxInfo& boxInfo = vecTxtBoxInfo[i];
+        std::cout << "Box ID=" << boxInfo.mID
+                  << ", Min=(" << boxInfo.mMin.x() << ", " << boxInfo.mMin.y()
+                  << ", " << boxInfo.mMin.z() << "), Max=(" << boxInfo.mMax.x()
+                  << ", " << boxInfo.mMax.y() << ", " << boxInfo.mMax.z() << ")" << std::endl;
+    }
+
+    bool hasCrossed = false;
+    for (size_t i = 0; i < vecTxtBoxInfo.size(); ++i)
+    {
+        for (size_t j = i + 1; j < vecTxtBoxInfo.size(); ++j)
+        {
+            if (vecTxtBoxInfo[i].IfBoxCrossed(vecTxtBoxInfo[j]) == TRUE)
+            {
+                std::cout << "警告：Box " << vecTxtBoxInfo[i].mID << " 与 Box "
+                          << vecTxtBoxInfo[j].mID << " 仍然重叠" << std::endl;
+                hasCrossed = true;
+            }
+        }
+    }
+
+    if (hasCrossed)
+    {
+        std::cout << "Box偏移去重叠测试失败" << std::endl;
+        return -1;
+    }
+
+    std::cout << "Box偏移去重叠测试通过：所有Box均不重叠" << std::endl;
+    return 0;
+}

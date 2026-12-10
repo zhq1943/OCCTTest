@@ -251,3 +251,6 @@ int CabinetAxonometricPdfTest(const char* file, const char* pdfFile,
 int ExportAxonometricDrawing(const std::vector<TopoDS_Shape>& shapes,
                              const char* outFile,
                              const char* title = NULL);
+
+//测试box解决重叠的问题
+int TestBoxMoveAlgo(const char* file);

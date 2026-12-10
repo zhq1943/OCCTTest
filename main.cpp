@@ -107,6 +107,11 @@ int main(int argc, char** argv)
         }
     }
 
+    if (1)
+    {
+        TestBoxMoveAlgo("test8.txt");
+    }
+
     // 旧 test6 结构（顶层 Box 数组）读取：函数体保留，调用注释掉。
     //{
     //    std::vector<TopoDS_Shape> jsonBoxShapes;
