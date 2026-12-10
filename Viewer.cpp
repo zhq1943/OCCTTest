@@ -2,7 +2,8 @@
 #include "Tests.h"      // ExportAxonometricDrawing（轴测图导出）
 
 #include <commdlg.h>    // GetSaveFileNameW（保存对话框）
-#include <string.h>     // _wcsicmp
+#include <string.h>     // _wcsicmp / strstr
+#include <math.h>       // fabs（截面轮廓平面判断）
 
 // ============================================================================
 // Viewer.cpp —— OCCT 可视化模块实现
@@ -26,6 +27,19 @@
 #include <BRepBndLib.hxx>
 #include <TopAbs.hxx>
 #include <TopExp_Explorer.hxx>
+// 属性页“截面轮廓”：从扫掠壳的平面端盖提取外环并离散为 2D 折线
+#include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
+#include <BRepTools.hxx>
+#include <BRepTools_WireExplorer.hxx>
+#include <TopoDS.hxx>
+#include <TopoDS_Edge.hxx>
+#include <TopoDS_Face.hxx>
+#include <TopoDS_Wire.hxx>
+#include <gp_Ax2.hxx>
+#include <gp_Pln.hxx>
+#include <gp_Pnt2d.hxx>
+#include <gp_Vec.hxx>
 #include <OpenGl_Context.hxx>
 #include <AIS_SelectionScheme.hxx>
 
@@ -868,6 +882,189 @@ namespace
     }
 
     const float kPanelWidth = 320.0f;   // 属性页固定宽度
+
+    // 形状是否含壳（复合体包裹单壳时也能识别）
+    bool HasShellSubShape(const TopoDS_Shape& shape)
+    {
+        if (shape.IsNull())
+            return false;
+        if (shape.ShapeType() == TopAbs_SHELL)
+            return true;
+        for (TopExp_Explorer it(shape, TopAbs_SHELL); it.More(); it.Next())
+            return true;
+        return false;
+    }
+
+    // 从扫掠壳中提取截面轮廓：
+    // 扫掠两端盖是一对法向平行（含反向）且平面间距最大的平面面，取其中一个端盖的外环，
+    // 按该端盖平面坐标逐边离散（直线取端点、曲线取 24 段）成 2D 折线。
+    bool ExtractShellSectionProfile(const TopoDS_Shape& shape, std::vector<gp_Pnt2d>& poly)
+    {
+        poly.clear();
+        if (shape.IsNull())
+            return false;
+
+        struct PlanarFaceInfo
+        {
+            TopoDS_Face face;
+            gp_Pln plane;
+            int edgeCount;
+        };
+        std::vector<PlanarFaceInfo> planarFaces;
+        for (TopExp_Explorer ex(shape, TopAbs_FACE); ex.More(); ex.Next())
+        {
+            const TopoDS_Face f = TopoDS::Face(ex.Current());
+            BRepAdaptor_Surface surf(f, Standard_True);
+            if (surf.GetType() != GeomAbs_Plane)
+                continue;
+            PlanarFaceInfo info;
+            info.face = f;
+            info.plane = surf.Plane();
+            info.edgeCount = 0;
+            for (TopExp_Explorer ee(f, TopAbs_EDGE); ee.More(); ee.Next())
+                ++info.edgeCount;
+            planarFaces.push_back(info);
+        }
+        if (planarFaces.empty())
+            return false;
+
+        // 优先取“法向平行且平面间距最大”的一对面作为两端盖
+        int pick = 0;
+        int bestI = -1;
+        double bestDist = -1.0;
+        for (size_t i = 0; i < planarFaces.size(); ++i)
+        {
+            const gp_Dir ni = planarFaces[i].plane.Axis().Direction();
+            for (size_t j = i + 1; j < planarFaces.size(); ++j)
+            {
+                const gp_Dir nj = planarFaces[j].plane.Axis().Direction();
+                if (fabs(ni.Dot(nj)) < 0.999)
+                    continue;
+                const gp_Vec v(planarFaces[i].plane.Location(), planarFaces[j].plane.Location());
+                const double d = fabs(v.Dot(gp_Vec(ni)));
+                if (d > bestDist)
+                {
+                    bestDist = d;
+                    bestI = (int)i;
+                }
+            }
+        }
+        if (bestI >= 0 && bestDist > 1.0e-6)
+        {
+            pick = bestI;
+        }
+        else
+        {
+            // 退化情况：取边数最多的平面面（截面环的边数通常多于直纹侧面）
+            for (size_t i = 1; i < planarFaces.size(); ++i)
+                if (planarFaces[i].edgeCount > planarFaces[pick].edgeCount)
+                    pick = (int)i;
+        }
+
+        const TopoDS_Face capFace = planarFaces[pick].face;
+        TopoDS_Wire outerWire = BRepTools::OuterWire(capFace);
+        if (outerWire.IsNull())
+        {
+            for (TopExp_Explorer we(capFace, TopAbs_WIRE); we.More(); we.Next())
+            {
+                outerWire = TopoDS::Wire(we.Current());
+                break;
+            }
+        }
+        if (outerWire.IsNull())
+            return false;
+
+        const gp_Ax3 ax = planarFaces[pick].plane.Position();
+        const gp_Dir xDir = ax.XDirection();
+        const gp_Dir yDir = ax.YDirection();
+        const gp_Pnt origin = ax.Location();
+
+        BRepTools_WireExplorer wex(outerWire);
+        for (; wex.More(); wex.Next())
+        {
+            const TopoDS_Edge edge = wex.Current();
+            BRepAdaptor_Curve curve(edge);
+            const double t0 = curve.FirstParameter();
+            const double t1 = curve.LastParameter();
+            const bool reversed = (edge.Orientation() == TopAbs_REVERSED);
+            const bool isLine = (curve.GetType() == GeomAbs_Line);
+            const int samples = isLine ? 1 : 24;
+            for (int k = 0; k <= samples; ++k)
+            {
+                const double ratio = (double)k / (double)samples;
+                const double u = reversed ? (t1 - (t1 - t0) * ratio)
+                                          : (t0 + (t1 - t0) * ratio);
+                const gp_Pnt p = curve.Value(u);
+                const gp_Vec v(origin, p);
+                const gp_Pnt2d q(v.Dot(gp_Vec(xDir)), v.Dot(gp_Vec(yDir)));
+                if (!poly.empty() && poly.back().Distance(q) < 1.0e-9)
+                    continue;
+                poly.push_back(q);
+            }
+        }
+        if (poly.size() > 2 && poly.front().Distance(poly.back()) < 1.0e-7)
+            poly.pop_back();
+        return poly.size() >= 3;
+    }
+
+    // 属性页内绘制 2D 截面轮廓预览（自动等比缩放并居中，Y 轴向上）
+    void DrawSectionProfilePreview(const std::vector<gp_Pnt2d>& poly)
+    {
+        if (poly.size() < 2)
+            return;
+
+        double minU = poly[0].X(), maxU = minU;
+        double minV = poly[0].Y(), maxV = minV;
+        for (size_t i = 1; i < poly.size(); ++i)
+        {
+            if (poly[i].X() < minU) minU = poly[i].X();
+            if (poly[i].X() > maxU) maxU = poly[i].X();
+            if (poly[i].Y() < minV) minV = poly[i].Y();
+            if (poly[i].Y() > maxV) maxV = poly[i].Y();
+        }
+        const double spanU = maxU - minU;
+        const double spanV = maxV - minV;
+
+        float canvasW = ImGui::GetContentRegionAvail().x;
+        if (canvasW < 80.0f)
+            canvasW = 80.0f;
+        const float canvasH = 180.0f;
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        const ImVec2 p1(p0.x + canvasW, p0.y + canvasH);
+
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(p0, p1, IM_COL32(24, 26, 30, 255), 4.0f);
+        draw->AddRect(p0, p1, IM_COL32(90, 95, 105, 255), 4.0f);
+
+        const double margin = 12.0;
+        const double availW = (double)canvasW - 2.0 * margin;
+        const double availH = (double)canvasH - 2.0 * margin;
+        double scale = 1.0;
+        if (spanU > 1.0e-9 || spanV > 1.0e-9)
+        {
+            const double sx = (spanU > 1.0e-9) ? availW / spanU : availW;
+            const double sy = (spanV > 1.0e-9) ? availH / spanV : availH;
+            scale = (sx < sy) ? sx : sy;
+        }
+        const double cu = (minU + maxU) * 0.5;
+        const double cv = (minV + maxV) * 0.5;
+        const float cx = p0.x + canvasW * 0.5f;
+        const float cy = p0.y + canvasH * 0.5f;
+
+        for (size_t i = 0; i < poly.size(); ++i)
+        {
+            const gp_Pnt2d& a = poly[i];
+            const gp_Pnt2d& b = poly[(i + 1) % poly.size()];
+            const ImVec2 pa(cx + (float)((a.X() - cu) * scale),
+                            cy - (float)((a.Y() - cv) * scale));
+            const ImVec2 pb(cx + (float)((b.X() - cu) * scale),
+                            cy - (float)((b.Y() - cv) * scale));
+            draw->AddLine(pa, pb, IM_COL32(90, 200, 255, 255), 1.5f);
+        }
+
+        ImGui::Dummy(ImVec2(canvasW, canvasH));
+        ImGui::Text(u8"轮廓段数：%d（闭合预览）", (int)poly.size());
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -1129,6 +1326,23 @@ void COCCTViewer::drawPropertyPanel()
             ImGui::Text(u8"面：%d", nbFaces);
             ImGui::Text(u8"边：%d", nbEdges);
             ImGui::Text(u8"顶点：%d", nbVerts);
+        }
+
+        // ---- Sweep 壳的截面轮廓（对象名含 "Sweep" 且形状为壳/含壳复合体）----
+        const char* selName = objectName(sel);
+        const bool isSweepObject = (selName != NULL && strstr(selName, "Sweep") != NULL);
+        const bool isShellShape = (shape.ShapeType() == TopAbs_SHELL) ||
+                                  ((shape.ShapeType() == TopAbs_COMPOUND) && HasShellSubShape(shape));
+        if (isSweepObject && isShellShape)
+        {
+            if (ImGui::CollapsingHeader(u8"截面轮廓", ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                std::vector<gp_Pnt2d> profile;
+                if (ExtractShellSectionProfile(shape, profile))
+                    DrawSectionProfilePreview(profile);
+                else
+                    ImGui::TextWrapped(u8"未能从该壳中提取到截面轮廓。");
+            }
         }
     }
     else
