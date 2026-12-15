@@ -217,7 +217,10 @@ int BuildHollowPrismTest();
 int BuildFaceOnInclinedPlaneTest();
 int LineSweepDXFTest();
 int UnorderedPathSweepDXFTest();
-int JsonWireSweepTest(const char* file, TopoDS_Shape& resultModel);
+// outSpineWires 可选：非空时回传每条扫掠定义的脊线（原始 3D 直线，起点->终点），
+// 供视图以红色线框叠加显示；脊线不做 HLR 消隐/遮挡计算，整条路径始终可见。
+int JsonWireSweepTest(const char* file, TopoDS_Shape& resultModel,
+                      std::vector<TopoDS_Shape>* outSpineWires = NULL);
 int JsonWireTest2(const char* file, TopoDS_Shape& resultModel);
 int JsonBoxTest(const char* file, std::vector<TopoDS_Shape>& boxShapes,
                 std::vector<TopoDS_Shape>& crossShapes,
@@ -230,8 +233,10 @@ int JsonBoxTest(const char* file, std::vector<TopoDS_Shape>& boxShapes,
 // 递归遍历每个 Cabinent 下所有 Children 组内的节点：Prism/Box/Sweep 各生成一个实体，
 // Component/Polymorphism 仅作为容器继续下钻；Ground/FaceInfo 按顶层条目各生成一组 3D 线段。
 // 所有结果依次追加到 shapes，对象名并行追加到 names（取 ParamTable.Name，缺失时按类型兜底）。
+// outSpineWires 可选：非空时回传各 Sweep 节点的脊线 wire（路径曲线），供视图红色置顶显示。
 int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
-                    std::vector<std::string>& names);
+                    std::vector<std::string>& names,
+                    std::vector<TopoDS_Shape>* outSpineWires = NULL);
 int ShapeClassTest();
 int CombineBoxTest();
 int ExpandBoxTest();

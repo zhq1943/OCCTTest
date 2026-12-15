@@ -69,6 +69,10 @@ public:
     void DisplayShape(const TopoDS_Shape& shape, const Quantity_Color& color,
                       AIS_DisplayMode mode = AIS_Shaded, const char* name = NULL);
     void DisplayShapes(const std::vector<TopoDS_Shape>& shapes);
+    // 线框显示且不做遮挡：对象置于 Topmost 图层（独立深度缓冲、最后绘制），
+    // 视图中不做 HLR 消隐/遮挡判定，脊线等参考曲线始终完整可见
+    void DisplayShapeOnTop(const TopoDS_Shape& shape, const Quantity_Color& color,
+                           AIS_DisplayMode mode = AIS_WireFrame, const char* name = NULL);
     // 透明实体 + 虚线边框：面全透明不可见，仅以虚线绘制面边界；拾取只响应棱边（边框），透明面不响应
     void DisplayShapeDashed(const TopoDS_Shape& shape, const Quantity_Color& color,
                             double transparency = 1.0, double lineWidth = 2.0,

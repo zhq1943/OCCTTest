@@ -2434,7 +2434,8 @@ static const bool g_usePolyHLR = false;
 // JSON 线框扫掠测试：
 // 加载 txt 中的 JSON 扫掠定义，逐条生成扫掠体并汇总为一个 Compound。
 // 返回值：0=成功（resultModel 为汇总模型）；-1=失败（resultModel 置空）。
-int JsonWireSweepTest(const char* file, TopoDS_Shape& resultModel)
+int JsonWireSweepTest(const char* file, TopoDS_Shape& resultModel,
+                      std::vector<TopoDS_Shape>* outSpineWires)
 {
     std::cout << "\n--- JSON 线框扫掠测试 ---" << std::endl;
     resultModel = TopoDS_Shape();
@@ -2459,6 +2460,21 @@ int JsonWireSweepTest(const char* file, TopoDS_Shape& resultModel)
         builder.Add(compound, solid);
     }
     resultModel = compound;
+
+    // 2b. 脊线：每条扫掠定义的路径本身（起点->终点直线），原样输出 3D 边，
+    //     供视图以红色线框叠加显示。这里是纯几何曲线，不做任何 HLR 消隐/
+    //     遮挡计算——位于扫掠体内部的路径段同样完整保留。
+    if (outSpineWires != NULL)
+    {
+        outSpineWires->clear();
+        for (size_t i = 0; i < items.size(); ++i)
+        {
+            BRepBuilderAPI_MakeEdge edgeMaker(items[i].sweepStart, items[i].sweepEnd);
+            if (edgeMaker.IsDone())
+                outSpineWires->push_back(edgeMaker.Edge());
+        }
+        std::cout << "扫掠脊线生成完成：脊线数=" << outSpineWires->size() << std::endl;
+    }
 
     // 3. 汇总状态信息：拓扑合法性 + 包围盒（供后续验证）
     BRepCheck_Analyzer checker(resultModel);
@@ -5038,8 +5054,10 @@ static TopoDS_Shape BuildPrismNodeSolid(const nlohmann::json& prismObj,
 // Section 为局部 2D 坐标（x,y 作 U/V），按旧 BuildSolidFromJsonItem 约定放置：
 //   截面法向 = 路径首段切向 T，U = 扫掠平面法向 × T，V = T × U；
 // 路径按 3D 段（Segment/Arc）建模；StartAng/EndAng 忽略（本数据恒为 0）。
+// outSpine 可选：非空时回传该扫掠的脊线 wire（路径曲线本身），供视图红色置顶显示。
 static TopoDS_Shape BuildSweepNodeSolid(const nlohmann::json& sweepObj,
-                                        const std::string& name, size_t index)
+                                        const std::string& name, size_t index,
+                                        TopoDS_Shape* outSpine = NULL)
 {
     const std::string tag = "[" + name + " #" + std::to_string(index) + "] ";
     if (!sweepObj.is_object() ||
@@ -5243,6 +5261,8 @@ static TopoDS_Shape BuildSweepNodeSolid(const nlohmann::json& sweepObj,
         std::cout << tag << "扫掠壳生成失败" << std::endl;
         return TopoDS_Shape();
     }
+    if (outSpine != NULL)
+        *outSpine = spineWire;
     return shell;
 }
 
@@ -5312,10 +5332,12 @@ static TopoDS_Shape BuildBoxNodeSolid(const nlohmann::json& boxObj,
 }
 
 // 递归遍历节点树：叶子（Prism/Box/Sweep）逐个建模追加，Component/Polymorphism 仅下钻。
+// outSpines 可选：非空时收集各 Sweep 节点的脊线 wire，供视图红色置顶显示。
 static void CollectCabinetNodeShapes(const nlohmann::json& node,
                                      std::vector<TopoDS_Shape>& shapes,
                                      std::vector<std::string>& names,
                                      size_t& prismIdx, size_t& boxIdx, size_t& sweepIdx,
+                                     std::vector<TopoDS_Shape>* outSpines,
                                      int& okCount, int& failCount)
 {
     if (!node.is_object())
@@ -5361,11 +5383,15 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
     {
         ++sweepIdx;
         const std::string name = "Sweep #" + std::to_string(sweepIdx);
-        TopoDS_Shape s = BuildSweepNodeSolid(node["Sweep"], name, sweepIdx);
+        TopoDS_Shape spine;
+        TopoDS_Shape s = BuildSweepNodeSolid(node["Sweep"], name, sweepIdx,
+                                             (outSpines != NULL) ? &spine : NULL);
         if (!s.IsNull())
         {
             shapes.push_back(s);
             names.push_back(name);
+            if (outSpines != NULL && !spine.IsNull())
+                outSpines->push_back(spine);
             ++okCount;
         }
         else
@@ -5384,19 +5410,24 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
                 continue;
             for (size_t ci = 0; ci < group.size(); ++ci)
                 CollectCabinetNodeShapes(group[ci], shapes, names,
-                                         prismIdx, boxIdx, sweepIdx, okCount, failCount);
+                                         prismIdx, boxIdx, sweepIdx, outSpines,
+                                         okCount, failCount);
         }
     }
 }
 
 // 新 test6.txt 结构测试入口：自动识别编码 -> 解析 -> 递归遍历建模 -> 输出 shapes/names。
+// outSpineWires 可选：非空时回传各 Sweep 节点的脊线 wire（路径曲线），供视图红色置顶显示。
 // 返回：0=全部成功；-1=读取/解析失败或存在建模失败条目。
 int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
-                    std::vector<std::string>& names)
+                    std::vector<std::string>& names,
+                    std::vector<TopoDS_Shape>* outSpineWires)
 {
     std::cout << "\n--- JSON 新结构测试（Cabinent/Children，文件: " << file << "）---" << std::endl;
     shapes.clear();
     names.clear();
+    if (outSpineWires != NULL)
+        outSpineWires->clear();
 
     std::string text;
     if (!ReadJsonTextAutoEncoding(file, text))
@@ -5448,7 +5479,8 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                             continue;
                         for (size_t ni = 0; ni < group.size(); ++ni)
                             CollectCabinetNodeShapes(group[ni], shapes, names,
-                                                     prismIdx, boxIdx, sweepIdx, okCount, failCount);
+                                                     prismIdx, boxIdx, sweepIdx, outSpineWires,
+                                                     okCount, failCount);
                     }
                 }
             }
@@ -5531,6 +5563,9 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
     {
         std::cout << "\n汇总：未生成任何对象" << std::endl;
     }
+
+    if (outSpineWires != NULL)
+        std::cout << "扫掠脊线生成完成：脊线数=" << outSpineWires->size() << std::endl;
 
     return failCount == 0 ? 0 : -1;
 }

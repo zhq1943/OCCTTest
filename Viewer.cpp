@@ -171,6 +171,15 @@ bool COCCTViewer::initOCCT()
     m_viewer->SetDefaultLights();                       // 默认灯光（头灯 + 环境光）
     m_viewer->SetLightOn();
 
+    // Topmost 图层：关闭深度测试并在绘制前清空深度缓冲，
+    // 置于该图层的对象（脊线等参考曲线）不做遮挡计算，始终完整可见
+    {
+        Graphic3d_ZLayerSettings topSettings = m_viewer->ZLayerSettings(Graphic3d_ZLayerId_Topmost);
+        topSettings.SetEnableDepthTest(Standard_False);
+        topSettings.SetClearDepth(Standard_True);
+        m_viewer->SetZLayerSettings(Graphic3d_ZLayerId_Topmost, topSettings);
+    }
+
     m_view = m_viewer->CreateView();
 
     m_ntWindow = new WNT_Window(reinterpret_cast<Aspect_Handle>(m_hWnd));
@@ -298,6 +307,36 @@ void COCCTViewer::DisplayShapeDashed(const TopoDS_Shape& shape, const Quantity_C
     if (name == NULL)
     {
         sprintf_s(autoName, u8"虚线框 #%d", static_cast<int>(m_displayed.size()));
+        name = autoName;
+    }
+    m_names[aisShape.get()] = name;
+}
+
+// ----------------------------------------------------------------------------
+// 线框显示且不做遮挡：对象放到 Topmost 图层（独立深度缓冲、最后绘制），
+// 视图不计算遮挡、不做 HLR 消隐，位于实体内部的线段同样完整绘制
+void COCCTViewer::DisplayShapeOnTop(const TopoDS_Shape& shape, const Quantity_Color& color,
+                                    AIS_DisplayMode mode, const char* name)
+{
+    if (shape.IsNull() || m_context.IsNull())
+    {
+        return;
+    }
+
+    Handle(AIS_Shape) aisShape = new AIS_Shape(shape);
+    aisShape->SetColor(color);
+    aisShape->SetDisplayMode(mode);
+    aisShape->SetZLayer(Graphic3d_ZLayerId_Topmost);   // 不做遮挡计算
+    // 线宽加粗，保证脊线在实体表面之上清晰可辨
+    aisShape->Attributes()->SetLineAspect(new Prs3d_LineAspect(color, Aspect_TOL_SOLID, 2.0));
+    m_context->Display(aisShape, Standard_False);
+
+    m_displayed.push_back(aisShape);
+
+    char autoName[64] = {};
+    if (name == NULL)
+    {
+        sprintf_s(autoName, u8"置顶线框 #%d", static_cast<int>(m_displayed.size()));
         name = autoName;
     }
     m_names[aisShape.get()] = name;

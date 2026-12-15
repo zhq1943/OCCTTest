@@ -80,16 +80,7 @@ int main(int argc, char** argv)
     // 收集 JSON 中的 FaceInfo 面轮廓线（3D 线段，黄色线框显示）
     std::vector<TopoDS_Shape> faceLines;
 
-    // JSON 线框扫掠测试（test3.txt：闭合多段线截面 + 单段路径，逐条建模汇总）
-    if(0)
-    {
-        TopoDS_Shape jsonSweepModel;
-        JsonWireSweepTest("test3.txt", jsonSweepModel);
-        if (!jsonSweepModel.IsNull())
-        {
-            viewShapes.push_back(jsonSweepModel);
-        }
-    }
+    // 只针对 test6.txt 内的数据：不再加载 test3.txt 等其它测试数据文件
 
     // JSON 线框综合测试（test4.txt：Prism 棱柱 + Sweep 扫掠混合条目，逐条建模汇总）
     // 屏蔽，不用测试
@@ -107,7 +98,7 @@ int main(int argc, char** argv)
         }
     }
 
-    if (1)
+    if (0)
     {
         TestBoxMoveAlgo("test8.txt");
     }
@@ -127,7 +118,9 @@ int main(int argc, char** argv)
     // shapes 与 names 一一对应，names 取 ParamTable.Name，供视图属性页显示）
     std::vector<TopoDS_Shape> cabinetShapes;
     std::vector<std::string> cabinetNames;
-    JsonCabinetTest("test6.txt", cabinetShapes, cabinetNames);
+    // 扫掠节点的脊线（3D 路径曲线，视图中红色置顶显示，不计算遮挡）
+    std::vector<TopoDS_Shape> cabinetSpineWires;
+    JsonCabinetTest("test6.txt", cabinetShapes, cabinetNames, &cabinetSpineWires);
 
     // 轴测图 PDF 测试（libharu）已屏蔽；需要输出 cabinet_axonometric.pdf 时取消下面注释
     // CabinetAxonometricPdfTest("test6.txt", "cabinet_axonometric.pdf", &cabinetShapes, &cabinetNames);
@@ -163,7 +156,8 @@ int main(int argc, char** argv)
                 const bool isFace   = (nm.size() >= 8 && nm.compare(0, 8, "FaceInfo") == 0);
                 const char* namePtr = nm.empty() ? NULL : nm.c_str();
                 if (isGround)
-                    viewer.DisplayShape(cabinetShapes[i], Quantity_Color(Quantity_NOC_RED),
+                    // 地面线用灰色，避免与红色扫掠脊线混淆
+                    viewer.DisplayShape(cabinetShapes[i], Quantity_Color(Quantity_NOC_GRAY50),
                                         AIS_WireFrame, namePtr);
                 else if (isFace)
                     viewer.DisplayShape(cabinetShapes[i], Quantity_Color(Quantity_NOC_YELLOW),
@@ -171,6 +165,15 @@ int main(int argc, char** argv)
                 else
                     viewer.DisplayShape(cabinetShapes[i], Quantity_Color(Quantity_NOC_STEELBLUE),
                                         AIS_Shaded, namePtr);
+            }
+            // 扫掠脊线：红色线框置于顶层显示，不做遮挡计算（不做 HLR 消隐），
+            // 位于扫掠体内部的脊线段同样完整可见
+            for (size_t i = 0; i < cabinetSpineWires.size(); ++i)
+            {
+                const std::string name = u8"Sweep 脊线 #" + std::to_string(i + 1);
+                viewer.DisplayShapeOnTop(cabinetSpineWires[i],
+                                         Quantity_Color(Quantity_NOC_RED),
+                                         AIS_WireFrame, name.c_str());
             }
             // 包围盒平面交叉线：红色线框叠加显示
             for (size_t i = 0; i < boxCrossShapes.size(); ++i)
