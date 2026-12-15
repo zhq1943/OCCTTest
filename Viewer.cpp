@@ -460,10 +460,15 @@ void COCCTViewer::SetAxonometricShapes(const std::vector<TopoDS_Shape>& shapes)
 // 格式错误（解析失败/未生成任何对象）与未知类型分别返回对应状态。
 ImportResult ImportGeometryFile(const char* path,
                                 std::vector<TopoDS_Shape>& shapes,
-                                std::vector<std::string>& names)
+                                std::vector<std::string>& names,
+                                std::vector<TopoDS_Shape>* outSpineWires)
 {
     shapes.clear();
     names.clear();
+    if (outSpineWires != NULL)
+    {
+        outSpineWires->clear();
+    }
     if (path == NULL || path[0] == '\0')
     {
         return ImportResult::FormatError;
@@ -475,7 +480,7 @@ ImportResult ImportGeometryFile(const char* path,
         return ImportResult::UnknownType;
     }
 
-    if (JsonCabinetTest(path, shapes, names) != 0 || shapes.empty())
+    if (JsonCabinetTest(path, shapes, names, outSpineWires) != 0 || shapes.empty())
     {
         return ImportResult::FormatError;
     }
@@ -506,7 +511,9 @@ void COCCTViewer::onImport()
 
     std::vector<TopoDS_Shape> shapes;
     std::vector<std::string> names;
-    const ImportResult result = ImportGeometryFile(pathA, shapes, names);
+    // 扫掠节点的脊线（3D 路径曲线，红色置顶显示，不计算遮挡）
+    std::vector<TopoDS_Shape> spineWires;
+    const ImportResult result = ImportGeometryFile(pathA, shapes, names, &spineWires);
     if (result == ImportResult::UnknownType)
     {
         MessageBoxW(m_hWnd, L"未知文件类型，导入失败", L"导入", MB_ICONERROR | MB_OK);
@@ -522,7 +529,7 @@ void COCCTViewer::onImport()
     RemoveAll();
     SetAxonometricShapes(shapes);
 
-    // 与主程序一致的显示规则：Ground/FaceInfo 线框，其余实体着色；名称进入属性页
+    // 与主程序一致的显示规则：Ground 灰色线框、FaceInfo 黄色线框，其余实体着色；名称进入属性页
     for (size_t i = 0; i < shapes.size(); ++i)
     {
         const std::string& nm = (i < names.size()) ? names[i] : std::string();
@@ -530,11 +537,20 @@ void COCCTViewer::onImport()
         const bool isFace   = (nm.size() >= 8 && nm.compare(0, 8, "FaceInfo") == 0);
         const char* namePtr = nm.empty() ? NULL : nm.c_str();
         if (isGround)
-            DisplayShape(shapes[i], Quantity_Color(Quantity_NOC_RED), AIS_WireFrame, namePtr);
+            // 地面线用灰色，避免与红色扫掠脊线混淆
+            DisplayShape(shapes[i], Quantity_Color(Quantity_NOC_GRAY50), AIS_WireFrame, namePtr);
         else if (isFace)
             DisplayShape(shapes[i], Quantity_Color(Quantity_NOC_YELLOW), AIS_WireFrame, namePtr);
         else
             DisplayShape(shapes[i], Quantity_Color(Quantity_NOC_STEELBLUE), AIS_Shaded, namePtr);
+    }
+    // 扫掠脊线：红色线框置于顶层显示，不做遮挡计算（不做 HLR 消隐），
+    // 位于扫掠体内部的脊线段同样完整可见
+    for (size_t i = 0; i < spineWires.size(); ++i)
+    {
+        const std::string name = u8"Sweep 脊线 #" + std::to_string(i + 1);
+        DisplayShapeOnTop(spineWires[i], Quantity_Color(Quantity_NOC_RED),
+                          AIS_WireFrame, name.c_str());
     }
     FitAll();
 }

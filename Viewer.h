@@ -51,9 +51,11 @@ enum class ImportResult
 
 // 按扩展名导入几何文件：txt/json 按 JSON 格式解析建模（参考 JsonCabinetTest）。
 // 成功时 shapes/names 非空且一一对应；失败时两者清空。
+// outSpineWires 可选：非空时回传各 Sweep 节点的脊线 wire（路径曲线），供视图红色置顶显示。
 ImportResult ImportGeometryFile(const char* path,
                                 std::vector<TopoDS_Shape>& shapes,
-                                std::vector<std::string>& names);
+                                std::vector<std::string>& names,
+                                std::vector<TopoDS_Shape>* outSpineWires = NULL);
 
 class COCCTViewer
 {
