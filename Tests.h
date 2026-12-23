@@ -166,6 +166,26 @@ struct JsonFrontPlaneInfo
     gp_Pnt pt;              // 前置平面上一点
 };
 
+// ---------- 柜体（Cabinet）信息 ----------
+
+// Cabinet 的摘要信息：JSON 导入阶段一次性保存（名称 / 前置平面 / 编号标注位置），
+// 菜单"分组"只对这里已保存的数据做计算，不会在点击时重新加载 txt/json 文件。
+struct CabinetInfo
+{
+    std::string label;                 // ParamTable.Label（含 "LT_XianTiao" 的柜体不参与分组）
+    std::string name;                  // ParamTable.Name
+    bool   hasFrontDir = false;        // 是否解析到 FrontPlnDir
+    gp_Dir frontDir;                   // 前置平面法向（分组依据：方向相同才可能同组）
+    bool   hasFrontPt = false;         // 是否解析到 FrontPlnPt
+    gp_Pnt frontPt;                    // 前置平面上一点（沿 frontDir 的间距决定是否同组）
+    bool   hasLabelPos = false;        // 编号文字位置是否有效
+    gp_Pnt labelPos;                   // 编号文字显示位置（柜体几何包围盒中心）
+    bool   hasBox = false;             // 柜体几何包围盒是否有效
+    gp_Pnt boxMin;                     // 包围盒最小角点（供侧夹门交叉判定）
+    gp_Pnt boxMax;                     // 包围盒最大角点
+    int    groupID = 0;                // 分组编号：0=未分组，1=A，2=B …
+};
+
 // JSON 线框条目统一容器
 struct JsonWireItem
 {
@@ -242,16 +262,21 @@ int JsonBoxTest(const char* file, std::vector<TopoDS_Shape>& boxShapes,
                 std::vector<TopoDS_Shape>& faceLines);
 
 // 新 test6.txt（Cabinent/Children 多层 JSON）解析与建模。
+// 顶层支持数组，或带 "Cabinets" 数组的对象（test10.txt 新结构：{"Cabinets":[条目...]}），
+// Cabinets 下的条目与数组顶层条目同构，展开后只遍历一次，不会重复导入同一批对象。
 // 递归遍历每个 Cabinent 下所有 Children 组内的节点：Prism/Box/Sweep 各生成一个实体，
 // Component/Polymorphism 仅作为容器继续下钻；Ground/FaceInfo 按顶层条目各生成一组 3D 线段。
 // 所有结果依次追加到 shapes，对象名并行追加到 names（取 ParamTable.Name，缺失时按类型兜底）。
 // outSpineWires 可选：非空时回传各 Sweep 节点的脊线 wire（路径曲线），供视图红色置顶显示。
 // outFrontPlanes 可选：非空时回传各对象的 ParamTable 前置平面信息（与 shapes 一一对应），
 // 供属性页显示 FrontPlnDir / FrontPlnPt。
+// outCabinets 可选：非空时回传各 Cabinet 的摘要信息（label / 名称 / 前置平面 / 标注位置），
+// 供"分组"算法与编号显示使用；导入后不再需要重新解析文件。
 int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                     std::vector<std::string>& names,
                     std::vector<TopoDS_Shape>* outSpineWires = NULL,
-                    std::vector<JsonFrontPlaneInfo>* outFrontPlanes = NULL);
+                    std::vector<JsonFrontPlaneInfo>* outFrontPlanes = NULL,
+                    std::vector<CabinetInfo>* outCabinets = NULL);
 int ShapeClassTest();
 int CombineBoxTest();
 int ExpandBoxTest();

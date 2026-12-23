@@ -1,5 +1,6 @@
 ﻿#include "Viewer.h"
 #include "Tests.h"      // ExportAxonometricDrawing（轴测图导出）
+#include "Algorithm.h"  // CAlgorithm::GroupCabinets（菜单"分组"）
 
 #include <commdlg.h>    // GetSaveFileNameW（保存对话框）
 #include <string.h>     // _wcsicmp / strstr
@@ -61,6 +62,7 @@ namespace
     const wchar_t* kWndClassName = L"OCCTViewerWindow";
     const UINT kCmdImport          = 40002;   // 菜单命令：文件 -> 导入
     const UINT kCmdExportAxonometric = 40001;   // 菜单命令：图纸 -> 轴测图
+    const UINT kCmdGroupCabinets   = 40003;   // 菜单命令：分组 -> 柜体分组
 }
 
 // ----------------------------------------------------------------------------
@@ -141,23 +143,27 @@ bool COCCTViewer::createWindow(int width, int height, const char* title)
 }
 
 // ----------------------------------------------------------------------------
-// 创建窗口菜单栏："文件"（其下"导入"）在前，"图纸"（其下"轴测图"）在后
+// 创建窗口菜单栏："文件"（其下"导入"）、"图纸"（其下"轴测图"）、"分组"（其下"柜体分组"）
 void COCCTViewer::createMenu()
 {
     HMENU hBar = CreateMenu();
     HMENU hFile = CreatePopupMenu();
     HMENU hDrawing = CreatePopupMenu();
-    if (hBar == NULL || hFile == NULL || hDrawing == NULL)
+    HMENU hGroup = CreatePopupMenu();
+    if (hBar == NULL || hFile == NULL || hDrawing == NULL || hGroup == NULL)
     {
         if (hBar != NULL) DestroyMenu(hBar);
         if (hFile != NULL) DestroyMenu(hFile);
         if (hDrawing != NULL) DestroyMenu(hDrawing);
+        if (hGroup != NULL) DestroyMenu(hGroup);
         return;
     }
     AppendMenuW(hFile, MF_STRING, kCmdImport, L"导入");
     AppendMenuW(hDrawing, MF_STRING, kCmdExportAxonometric, L"轴测图");
+    AppendMenuW(hGroup, MF_STRING, kCmdGroupCabinets, L"柜体分组");
     AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hFile), L"文件");
     AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hDrawing), L"图纸");
+    AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hGroup), L"分组");
     m_hMenu = hBar;
     SetMenu(m_hWnd, m_hMenu);
 }
@@ -369,13 +375,16 @@ void COCCTViewer::DisplayShapes(const std::vector<TopoDS_Shape>& shapes)
 }
 
 // ----------------------------------------------------------------------------
-// 显示 3D 文字标注：AIS_TextLabel 以屏幕朝向渲染，锚点为模型坐标
-void COCCTViewer::DisplayText(const gp_Pnt& position, const TCollection_AsciiString& text,
-                              const Quantity_Color& color, double height, const char* name)
+// 显示 3D 文字标注：AIS_TextLabel 以屏幕朝向渲染，锚点为模型坐标。
+// 返回创建出的标注对象句柄（入参非法时返回空句柄），便于调用方后续移除。
+Handle(AIS_TextLabel) COCCTViewer::DisplayText(const gp_Pnt& position,
+                                               const TCollection_AsciiString& text,
+                                               const Quantity_Color& color, double height,
+                                               const char* name)
 {
     if (text.IsEmpty() || m_context.IsNull())
     {
-        return;
+        return Handle(AIS_TextLabel)();
     }
 
     Handle(AIS_TextLabel) label = new AIS_TextLabel();
@@ -396,6 +405,7 @@ void COCCTViewer::DisplayText(const gp_Pnt& position, const TCollection_AsciiStr
     {
         m_names[label.get()] = std::string(u8"标注 ") + text.ToCString();
     }
+    return label;
 }
 
 // ----------------------------------------------------------------------------
@@ -475,6 +485,7 @@ void COCCTViewer::RemoveAll()
     m_displayed.clear();
     m_names.clear();
     m_frontPlanes.clear();
+    m_groupLabels.clear();      // EraseAll 已一并清除分组编号文字，这里只丢弃句柄
     // 地面网格不属于模型数据，清空后重新显示，保持场景始终有地面参考
     if (!m_groundGrid.IsNull())
     {
@@ -552,13 +563,21 @@ void COCCTViewer::SetAxonometricShapes(const std::vector<TopoDS_Shape>& shapes)
 }
 
 // ----------------------------------------------------------------------------
+// 记录已导入的柜体信息：菜单"分组"只基于这份数据计算，不再重新读取文件
+void COCCTViewer::SetCabinets(const std::vector<CabinetInfo>& cabinets)
+{
+    m_cabinets = cabinets;
+}
+
+// ----------------------------------------------------------------------------
 // 按扩展名导入几何文件：仅 txt/json 按 JSON 格式尝试建模（参考 JsonCabinetTest）。
 // 格式错误（解析失败/未生成任何对象）与未知类型分别返回对应状态。
 ImportResult ImportGeometryFile(const char* path,
                                 std::vector<TopoDS_Shape>& shapes,
                                 std::vector<std::string>& names,
                                 std::vector<TopoDS_Shape>* outSpineWires,
-                                std::vector<JsonFrontPlaneInfo>* outFrontPlanes)
+                                std::vector<JsonFrontPlaneInfo>* outFrontPlanes,
+                                std::vector<CabinetInfo>* outCabinets)
 {
     shapes.clear();
     names.clear();
@@ -569,6 +588,10 @@ ImportResult ImportGeometryFile(const char* path,
     if (outFrontPlanes != NULL)
     {
         outFrontPlanes->clear();
+    }
+    if (outCabinets != NULL)
+    {
+        outCabinets->clear();
     }
     if (path == NULL || path[0] == '\0')
     {
@@ -581,7 +604,8 @@ ImportResult ImportGeometryFile(const char* path,
         return ImportResult::UnknownType;
     }
 
-    if (JsonCabinetTest(path, shapes, names, outSpineWires, outFrontPlanes) != 0 || shapes.empty())
+    if (JsonCabinetTest(path, shapes, names, outSpineWires, outFrontPlanes, outCabinets) != 0 ||
+        shapes.empty())
     {
         return ImportResult::FormatError;
     }
@@ -616,7 +640,10 @@ void COCCTViewer::onImport()
     std::vector<TopoDS_Shape> spineWires;
     // 各对象 ParamTable 的前置平面信息（FrontPlnDir / FrontPlnPt，属性页显示）
     std::vector<JsonFrontPlaneInfo> frontPlanes;
-    const ImportResult result = ImportGeometryFile(pathA, shapes, names, &spineWires, &frontPlanes);
+    // 各 Cabinet 的摘要信息（菜单"分组"的数据来源，导入后不再重新解析文件）
+    std::vector<CabinetInfo> cabinets;
+    const ImportResult result = ImportGeometryFile(pathA, shapes, names, &spineWires, &frontPlanes,
+                                                   &cabinets);
     if (result == ImportResult::UnknownType)
     {
         MessageBoxW(m_hWnd, L"未知文件类型，导入失败", L"导入", MB_ICONERROR | MB_OK);
@@ -631,6 +658,7 @@ void COCCTViewer::onImport()
     // 清空旧的几何数据，只保留本次导入结果
     RemoveAll();
     SetAxonometricShapes(shapes);
+    SetCabinets(cabinets);
 
     // 与主程序一致的显示规则：Ground 灰色线框、FaceInfo 黄色线框，其余实体着色；名称进入属性页
     for (size_t i = 0; i < shapes.size(); ++i)
@@ -736,6 +764,83 @@ void COCCTViewer::onExportAxonometric()
 }
 
 // ----------------------------------------------------------------------------
+// 分组 -> 柜体分组：对导入阶段已保存的柜体信息按前置平面分组（CAlgorithm::GroupCabinets），
+// 不同组分配 A、B、C … 编号，并把编号以文字标注到组内每个柜体上。
+// 全程只使用 m_cabinets，不重新读取任何文件。
+void COCCTViewer::onGroupCabinets()
+{
+    if (m_cabinets.empty())
+    {
+        MessageBoxW(m_hWnd, L"当前没有柜体数据，请先通过\"文件 -> 导入\"导入 txt/json 文件。",
+                    L"分组", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+
+    // 算法只写回 groupID，直接作用于已保存的数据
+    CAlgorithm::GroupCabinets(m_cabinets);
+
+    // 先清除上一次的编号文字，避免重复叠加
+    clearGroupLabels();
+
+    int groupCount = 0;
+    size_t labelled = 0;
+    std::cout << "\n--- 柜体分组结果 ---" << std::endl;
+    for (size_t i = 0; i < m_cabinets.size(); ++i)
+    {
+        const CabinetInfo& info = m_cabinets[i];
+        if (info.groupID > groupCount)
+            groupCount = info.groupID;
+
+        std::string code = "--";
+        if (info.groupID > 0)
+        {
+            code = GroupCode(info.groupID);
+            // 编号文字标注在柜体几何包围盒中心（Topmost 图层，始终可见）
+            if (info.hasLabelPos)
+            {
+                const std::string labelName = u8"分组编号 " + code;
+                Handle(AIS_TextLabel) label =
+                    DisplayText(info.labelPos, TCollection_AsciiString(code.c_str()),
+                                Quantity_Color(Quantity_NOC_RED), 60.0, labelName.c_str());
+                if (!label.IsNull())
+                {
+                    m_groupLabels.push_back(label);
+                    ++labelled;
+                }
+            }
+        }
+        std::cout << "  柜体[" << (i + 1) << "] 组=" << code
+                  << "  Label=" << info.label << "  名称=" << info.name << std::endl;
+    }
+    if (!m_context.IsNull())
+    {
+        m_context->UpdateCurrentViewer();   // 立即把新增的文字标注送入视图刷新
+    }
+    Redraw();
+    std::cout << "分组完成：柜体=" << m_cabinets.size() << "  组数=" << groupCount
+              << "  编号标注=" << labelled << std::endl;
+}
+
+// ----------------------------------------------------------------------------
+// 清除分组编号文字（重新分组或重新导入时调用）
+void COCCTViewer::clearGroupLabels()
+{
+    if (m_context.IsNull())
+    {
+        m_groupLabels.clear();
+        return;
+    }
+    for (size_t i = 0; i < m_groupLabels.size(); ++i)
+    {
+        if (m_groupLabels[i].IsNull())
+            continue;
+        m_context->Remove(m_groupLabels[i], Standard_False);
+        m_names.erase(m_groupLabels[i].get());   // 名称表同步清理，避免残留失效指针
+    }
+    m_groupLabels.clear();
+}
+
+// ----------------------------------------------------------------------------
 // 消息循环：PeekMessage 取消息后立即渲染一帧（OCCT 场景 + ImGui 属性页），
 // 空闲时等待消息或最多 10ms，既保证交互响应又避免空转占满 CPU
 int COCCTViewer::Run()
@@ -804,6 +909,11 @@ LRESULT COCCTViewer::onMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
         if (LOWORD(wParam) == kCmdExportAxonometric)
         {
             onExportAxonometric();
+            return 0;
+        }
+        if (LOWORD(wParam) == kCmdGroupCabinets)
+        {
+            onGroupCabinets();
             return 0;
         }
         break;

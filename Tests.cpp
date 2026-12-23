@@ -4587,10 +4587,13 @@ int JsonBoxTest(const char* file, std::vector<TopoDS_Shape>& boxShapes,
 // ============================================================================
 // 新 test6.txt 结构（Cabinent / Children 多层 JSON）解析与建模
 //
-// 顶层数组元素分三类：
+// 顶层容器可以为数组，或为带 "Cabinets" 数组的对象（test10.txt 新结构）：
+//   [ 条目, ... ]  或  {"Cabinets":[ 条目, ... ]}
+// 条目分三类：
 //   {"Cabinent":[{ "Children":[[节点,...],...], "Component":{"ParamTable":{"Name":..}} }]}
 //   {"Ground":[{"Line":{"start":{x,y,z},"end":{x,y,z}}}, ...]}
 //   {"FaceInfo":[{"start":{x,y,z},"end":{x,y,z}}, ...]}
+// Cabinets 下的条目与数组顶层条目完全同构，展开后与既有流程共用同一遍遍历。
 // 节点对象统一含 "Children"（数组的数组，null=叶子）和一个类型键：
 //   Component / Polymorphism：容器，仅继续遍历 Children；
 //   Prism：Outline=[{PlaneNormal}, {Type:"Segment",Start,End}
@@ -5515,14 +5518,59 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
     }
 }
 
+// Cabinet 级别参数表所在节点：柜体自身的 ParamTable，或 Component / Polymorphism 容器内的
+// ParamTable（test10.txt 把柜体参数放在 Component 下）。找到时返回含 ParamTable 的对象。
+static const nlohmann::json* FindCabinetParamHolder(const nlohmann::json& cab)
+{
+    if (!cab.is_object())
+        return NULL;
+    if (cab.contains("ParamTable") && cab["ParamTable"].is_object())
+        return &cab;
+    static const char* holders[] = { "Component", "Polymorphism" };
+    for (size_t k = 0; k < sizeof(holders) / sizeof(holders[0]); ++k)
+    {
+        if (!cab.contains(holders[k]) || !cab[holders[k]].is_object())
+            continue;
+        const nlohmann::json& holder = cab[holders[k]];
+        if (holder.contains("ParamTable") && holder["ParamTable"].is_object())
+            return &holder;
+    }
+    return NULL;
+}
+
+// 取 Cabinet 的摘要信息（Label / Name / FrontPlnDir / FrontPlnPt），供分组与编号显示使用
+static void ParseJsonCabinetInfo(const nlohmann::json& cab, CabinetInfo& out)
+{
+    out = CabinetInfo();
+    const nlohmann::json* holder = FindCabinetParamHolder(cab);
+    if (holder == NULL)
+        return;
+
+    const nlohmann::json& paramTable = (*holder)["ParamTable"];
+    if (paramTable.contains("Name") && paramTable["Name"].is_string())
+        out.name = paramTable["Name"].get<std::string>();
+    if (paramTable.contains("Label") && paramTable["Label"].is_string())
+        out.label = paramTable["Label"].get<std::string>();
+
+    JsonFrontPlaneInfo frontPlane;
+    ParseJsonFrontPlane(*holder, frontPlane);
+    out.hasFrontDir = frontPlane.hasDir;
+    out.frontDir    = frontPlane.dir;
+    out.hasFrontPt  = frontPlane.hasPt;
+    out.frontPt     = frontPlane.pt;
+}
+
 // 新 test6.txt 结构测试入口：自动识别编码 -> 解析 -> 递归遍历建模 -> 输出 shapes/names。
+// 顶层可为数组，或为带 "Cabinets" 数组的对象（test10.txt 新结构，展开后走同一处理分支）。
 // outSpineWires 可选：非空时回传各 Sweep 节点的脊线 wire（路径曲线），供视图红色置顶显示。
 // outFrontPlanes 可选：非空时回传各对象 ParamTable 的前置平面信息（与 shapes 一一对应）。
+// outCabinets 可选：非空时回传各 Cabinet 的摘要信息（label / 名称 / 前置平面 / 标注位置）。
 // 返回：0=全部成功；-1=读取/解析失败或存在建模失败条目。
 int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                     std::vector<std::string>& names,
                     std::vector<TopoDS_Shape>* outSpineWires,
-                    std::vector<JsonFrontPlaneInfo>* outFrontPlanes)
+                    std::vector<JsonFrontPlaneInfo>* outFrontPlanes,
+                    std::vector<CabinetInfo>* outCabinets)
 {
     std::cout << "\n--- JSON 新结构测试（Cabinent/Children，文件: " << file << "）---" << std::endl;
     shapes.clear();
@@ -5531,6 +5579,8 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
         outSpineWires->clear();
     if (outFrontPlanes != NULL)
         outFrontPlanes->clear();
+    if (outCabinets != NULL)
+        outCabinets->clear();
 
     std::string text;
     if (!ReadJsonTextAutoEncoding(file, text))
@@ -5546,18 +5596,43 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
         std::cout << "错误：JSON格式错误: " << e.what() << std::endl;
         return -1;
     }
-    if (!root.is_array())
+    // 顶层容器两种结构：
+    //   1) 顶层数组：[{"Cabinet":[...]}, {"Ground":[...]}, {"FaceInfo":[...]}, ...]（既有数据）
+    //   2) 顶层对象：{"Cabinets":[{"Cabinet":[...]}, ...]}（test10 新增 Cabinets 字段）
+    // Cabinets 只是外层容器，其元素与第 1 种结构的条目完全同构。这里统一展开成一份
+    // 元素列表后只遍历一次：Cabinets 自身不再被当作条目处理，其内层条目也不会被
+    // 根节点遍历重复访问，避免同一批对象被导入两次。
+    std::vector<const nlohmann::json*> elements;
+    if (root.is_array())
     {
-        std::cout << "错误：JSON顶层必须是数组" << std::endl;
+        elements.reserve(root.size());
+        for (size_t i = 0; i < root.size(); ++i)
+            elements.push_back(&root[i]);
+    }
+    else if (root.is_object())
+    {
+        if (!root.contains("Cabinets") || !root["Cabinets"].is_array())
+        {
+            std::cout << "错误：JSON顶层对象缺少 Cabinets 数组" << std::endl;
+            return -1;
+        }
+        const nlohmann::json& cabinets = root["Cabinets"];
+        elements.reserve(cabinets.size());
+        for (size_t i = 0; i < cabinets.size(); ++i)
+            elements.push_back(&cabinets[i]);
+    }
+    else
+    {
+        std::cout << "错误：JSON顶层必须是数组或含 Cabinets 数组的对象" << std::endl;
         return -1;
     }
 
     size_t prismIdx = 0, boxIdx = 0, sweepIdx = 0, groundIdx = 0, faceIdx = 0;
     int okCount = 0, failCount = 0, cabCount = 0, groundCount = 0, faceCount = 0;
 
-    for (size_t i = 0; i < root.size(); ++i)
+    for (size_t i = 0; i < elements.size(); ++i)
     {
-        const nlohmann::json& elem = root[i];
+        const nlohmann::json& elem = *elements[i];
         if (!elem.is_object())
             continue;
 
@@ -5573,6 +5648,10 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                 if (!cab.is_object())
                     continue;
                 ++cabCount;
+                // 柜体摘要信息（分组与编号显示的数据来源）：导入阶段一次性保存
+                CabinetInfo cabInfo;
+                ParseJsonCabinetInfo(cab, cabInfo);
+                const size_t shapeBegin = shapes.size();
                 if (cab.contains("Children") && cab["Children"].is_array())
                 {
                     for (size_t gi = 0; gi < cab["Children"].size(); ++gi)
@@ -5586,6 +5665,28 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                                                      outFrontPlanes, okCount, failCount);
                     }
                 }
+                // 编号文字位置 = 本柜体全部几何的包围盒中心（柜体无几何时不可标注）
+                if (shapes.size() > shapeBegin)
+                {
+                    Bnd_Box cabBox;
+                    for (size_t si = shapeBegin; si < shapes.size(); ++si)
+                        BRepBndLib::Add(shapes[si], cabBox);
+                    if (!cabBox.IsVoid())
+                    {
+                        double xmin, ymin, zmin, xmax, ymax, zmax;
+                        cabBox.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+                        cabInfo.labelPos = gp_Pnt((xmin + xmax) * 0.5,
+                                                  (ymin + ymax) * 0.5,
+                                                  (zmin + zmax) * 0.5);
+                        cabInfo.hasLabelPos = true;
+                        // 包围盒本身保留下来：侧夹门（LT_ZhuangSJ_CeJiaMen）按包围盒交叉补入组
+                        cabInfo.boxMin = gp_Pnt(xmin, ymin, zmin);
+                        cabInfo.boxMax = gp_Pnt(xmax, ymax, zmax);
+                        cabInfo.hasBox = true;
+                    }
+                }
+                if (outCabinets != NULL)
+                    outCabinets->push_back(cabInfo);
             }
         }
         else if (elem.contains("Ground") && elem["Ground"].is_array())
@@ -5685,6 +5786,25 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
         }
         std::cout << "前置平面信息：条目=" << outFrontPlanes->size()
                   << " FrontPlnDir=" << dirCount << " FrontPlnPt=" << ptCount << std::endl;
+    }
+
+    // 柜体摘要信息统计（"分组"算法直接使用这份数据，不再重新读取文件）
+    if (outCabinets != NULL)
+    {
+        size_t dirCount = 0, ptCount = 0, posCount = 0;
+        for (size_t i = 0; i < outCabinets->size(); ++i)
+        {
+            const CabinetInfo& info = (*outCabinets)[i];
+            if (info.hasFrontDir)
+                ++dirCount;
+            if (info.hasFrontPt)
+                ++ptCount;
+            if (info.hasLabelPos)
+                ++posCount;
+        }
+        std::cout << "柜体信息：条目=" << outCabinets->size()
+                  << " FrontPlnDir=" << dirCount << " FrontPlnPt=" << ptCount
+                  << " 可标注=" << posCount << std::endl;
     }
 
     return failCount == 0 ? 0 : -1;

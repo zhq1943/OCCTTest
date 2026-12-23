@@ -1,5 +1,6 @@
 ﻿#include "Tests.h"
 #include "Viewer.h"
+#include "Algorithm.h"
 
 int main(int argc, char** argv)
 {
@@ -38,6 +39,38 @@ int main(int argc, char** argv)
             std::cout << "导入失败" << std::endl;
         }
         return -1;
+    }
+
+    // 自动化验证入口（不打开界面）：
+    //   ProjectOCCT.exe --group-test <文件>
+    // 导入 JSON 后直接调用柜体分组算法，打印每个柜体的分组编号，用于核对分组结果。
+    if (argc >= 3 && std::string(argv[1]) == "--group-test")
+    {
+        std::vector<TopoDS_Shape> groupShapes;
+        std::vector<std::string> groupNames;
+        std::vector<CabinetInfo> groupCabinets;
+        JsonCabinetTest(argv[2], groupShapes, groupNames, NULL, NULL, &groupCabinets);
+        if (groupCabinets.empty())
+        {
+            std::cout << "分组验证失败：未解析到 Cabinet 数据" << std::endl;
+            return -1;
+        }
+        CAlgorithm::GroupCabinets(groupCabinets);
+        int maxGroup = 0;
+        for (size_t i = 0; i < groupCabinets.size(); ++i)
+        {
+            const CabinetInfo& info = groupCabinets[i];
+            if (info.groupID > maxGroup)
+                maxGroup = info.groupID;
+            const std::string code = (info.groupID > 0) ? GroupCode(info.groupID)
+                                                        : std::string("--");
+            std::cout << "Cabinet[" << (i + 1) << "] 组=" << code
+                      << "  可标注=" << (info.hasLabelPos ? "是" : "否")
+                      << "  标注点=(" << info.labelPos.X() << ", " << info.labelPos.Y() << ", "
+                      << info.labelPos.Z() << ")  Label=" << info.label << std::endl;
+        }
+        std::cout << "分组验证：柜体=" << groupCabinets.size() << " 组数=" << maxGroup << std::endl;
+        return 0;
     }
 
     // 自动化验证入口（不打开界面）：
@@ -135,8 +168,10 @@ int main(int argc, char** argv)
     std::vector<TopoDS_Shape> cabinetSpineWires;
     // 各对象 ParamTable 的前置平面信息（FrontPlnDir / FrontPlnPt，与 cabinetShapes 一一对应）
     std::vector<JsonFrontPlaneInfo> cabinetFrontPlanes;
+    // 各 Cabinet 的摘要信息（菜单"分组"的数据来源，导入后不再重新解析文件）
+    std::vector<CabinetInfo> cabinetInfos;
     JsonCabinetTest("test10.txt", cabinetShapes, cabinetNames, &cabinetSpineWires,
-                    &cabinetFrontPlanes);
+                    &cabinetFrontPlanes, &cabinetInfos);
 
     // 轴测图 PDF 测试（libharu）已屏蔽；需要输出 cabinet_axonometric.pdf 时取消下面注释
     // CabinetAxonometricPdfTest("test6.txt", "cabinet_axonometric.pdf", &cabinetShapes, &cabinetNames);
@@ -162,6 +197,8 @@ int main(int argc, char** argv)
         {
             // 菜单"图纸 -> 轴测图"导出所用的模型（Cabinet 解析结果）
             viewer.SetAxonometricShapes(cabinetShapes);
+            // 菜单"分组 -> 柜体分组"所用的柜体信息（导入阶段已保存，点击分组不再读文件）
+            viewer.SetCabinets(cabinetInfos);
 
             viewer.DisplayShapes(viewShapes);
             // 新结构模型：逐个显示并按名称区分线条/实体，名称进入属性页（ParamTable.Name）

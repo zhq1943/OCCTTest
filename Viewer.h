@@ -55,11 +55,13 @@ enum class ImportResult
 // 成功时 shapes/names 非空且一一对应；失败时两者清空。
 // outSpineWires 可选：非空时回传各 Sweep 节点的脊线 wire（路径曲线），供视图红色置顶显示。
 // outFrontPlanes 可选：非空时回传各对象的 ParamTable 前置平面信息（与 shapes 一一对应）。
+// outCabinets 可选：非空时回传各 Cabinet 的摘要信息（label / 名称 / 前置平面 / 标注位置）。
 ImportResult ImportGeometryFile(const char* path,
                                 std::vector<TopoDS_Shape>& shapes,
                                 std::vector<std::string>& names,
                                 std::vector<TopoDS_Shape>* outSpineWires = NULL,
-                                std::vector<JsonFrontPlaneInfo>* outFrontPlanes = NULL);
+                                std::vector<JsonFrontPlaneInfo>* outFrontPlanes = NULL,
+                                std::vector<CabinetInfo>* outCabinets = NULL);
 
 class COCCTViewer
 {
@@ -83,10 +85,11 @@ public:
     void DisplayShapeDashed(const TopoDS_Shape& shape, const Quantity_Color& color,
                             double transparency = 1.0, double lineWidth = 2.0,
                             const char* name = NULL);
-    // 显示 3D 文字标注（AIS_TextLabel：屏幕朝向、固定像素高度）
-    void DisplayText(const gp_Pnt& position, const TCollection_AsciiString& text,
-                     const Quantity_Color& color, double height = 22.0,
-                     const char* name = NULL);
+    // 显示 3D 文字标注（AIS_TextLabel：屏幕朝向、固定像素高度），返回标注对象句柄
+    Handle(AIS_TextLabel) DisplayText(const gp_Pnt& position,
+                                      const TCollection_AsciiString& text,
+                                      const Quantity_Color& color, double height = 22.0,
+                                      const char* name = NULL);
 
     // 显示默认地面网格：位于原点、法向 +Z（向上）的超大平面（代表地面），
     // 网格密度固定为 density 格（默认 100），网格线以灰色虚线绘制；
@@ -106,6 +109,9 @@ public:
     // 设置"图纸 -> 轴测图"导出使用的模型集合（不入视图，仅供菜单导出）
     void SetAxonometricShapes(const std::vector<TopoDS_Shape>& shapes);
 
+    // 设置已导入的柜体信息（菜单"分组"基于这份数据计算，不再重新读取文件）
+    void SetCabinets(const std::vector<CabinetInfo>& cabinets);
+
     // 进入模态消息循环，直到窗口关闭；返回后窗口与视图资源已释放
     int Run();
 
@@ -121,9 +127,11 @@ private:
     bool initOCCT();
     void destroy();
 
-    void createMenu();                              // 创建窗口菜单栏（文件 -> 导入；图纸 -> 轴测图）
+    void createMenu();                              // 创建窗口菜单栏（文件 -> 导入；图纸 -> 轴测图；分组）
     void onImport();                                // 打开对话框选择文件，按 JSON 导入并显示
     void onExportAxonometric();                     // 保存对话框 + 轴测图导出
+    void onGroupCabinets();                         // 对已保存的柜体信息分组并显示组编号
+    void clearGroupLabels();                        // 清除上一次分组显示的文字编号
 
     // ---- ImGui 覆盖层（属性页） ----
     void initImGui();                               // 首次渲染时延迟初始化（需 GL 上下文就绪）
@@ -171,6 +179,8 @@ private:
     std::map<const AIS_InteractiveObject*, std::string> m_names; // 对象名称（属性页显示）
     std::map<const AIS_InteractiveObject*, FrontPlaneInfo> m_frontPlanes; // 对象前置平面（属性页显示）
     std::vector<TopoDS_Shape>        m_axonometricShapes; // 轴测图导出模型
+    std::vector<CabinetInfo>         m_cabinets;          // 已导入的柜体信息（分组数据来源）
+    std::vector<Handle(AIS_TextLabel)> m_groupLabels;     // 分组编号文字（重新分组时先清除）
 
     bool m_imguiReady;                           // ImGui 是否已初始化
     bool m_lDown;                                // 左键按下（旋转 / 单击选中）
