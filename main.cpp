@@ -170,8 +170,10 @@ int main(int argc, char** argv)
     std::vector<JsonFrontPlaneInfo> cabinetFrontPlanes;
     // 各 Cabinet 的摘要信息（菜单"分组"的数据来源，导入后不再重新解析文件）
     std::vector<CabinetInfo> cabinetInfos;
+    // 各对象的 Section 截面轮廓数据（文件原始数据，属性页直接显示，与 cabinetShapes 一一对应）
+    std::vector<SectionProfileData> cabinetSectionProfiles;
     JsonCabinetTest("test10.txt", cabinetShapes, cabinetNames, &cabinetSpineWires,
-                    &cabinetFrontPlanes, &cabinetInfos);
+                    &cabinetFrontPlanes, &cabinetInfos, &cabinetSectionProfiles);
 
     // 轴测图 PDF 测试（libharu）已屏蔽；需要输出 cabinet_axonometric.pdf 时取消下面注释
     // CabinetAxonometricPdfTest("test6.txt", "cabinet_axonometric.pdf", &cabinetShapes, &cabinetNames);
@@ -225,6 +227,11 @@ int main(int argc, char** argv)
                     const JsonFrontPlaneInfo& frontPlane = cabinetFrontPlanes[i];
                     viewer.SetLastShapeFrontPlane(frontPlane.hasDir, frontPlane.dir,
                                                   frontPlane.hasPt, frontPlane.pt);
+                }
+                // 该对象的 Section 截面轮廓（文件原始数据）进入属性页
+                if (i < cabinetSectionProfiles.size() && !cabinetSectionProfiles[i].segments.empty())
+                {
+                    viewer.SetLastShapeSectionProfile(cabinetSectionProfiles[i]);
                 }
             }
             // 扫掠脊线：红色线框置于顶层显示，不做遮挡计算（不做 HLR 消隐），

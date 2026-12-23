@@ -56,12 +56,15 @@ enum class ImportResult
 // outSpineWires 可选：非空时回传各 Sweep 节点的脊线 wire（路径曲线），供视图红色置顶显示。
 // outFrontPlanes 可选：非空时回传各对象的 ParamTable 前置平面信息（与 shapes 一一对应）。
 // outCabinets 可选：非空时回传各 Cabinet 的摘要信息（label / 名称 / 前置平面 / 标注位置）。
+// outSectionProfiles 可选：非空时回传各对象的 Section 截面轮廓数据（与 shapes 一一对应；
+// Sweep 为文件原始 Section，不含 XOFFSET/YOFFSET 平移），供属性页直接绘制轮廓。
 ImportResult ImportGeometryFile(const char* path,
                                 std::vector<TopoDS_Shape>& shapes,
                                 std::vector<std::string>& names,
                                 std::vector<TopoDS_Shape>* outSpineWires = NULL,
                                 std::vector<JsonFrontPlaneInfo>* outFrontPlanes = NULL,
-                                std::vector<CabinetInfo>* outCabinets = NULL);
+                                std::vector<CabinetInfo>* outCabinets = NULL,
+                                std::vector<SectionProfileData>* outSectionProfiles = NULL);
 
 class COCCTViewer
 {
@@ -99,6 +102,11 @@ public:
     // 记录"最近一次显示的对象"的 JSON 参数表前置平面信息（ParamTable.FrontPlnDir /
     // ParamTable.FrontPlnPt），属性页据此显示对应条目。需紧跟对应的 DisplayShape 调用。
     void SetLastShapeFrontPlane(bool hasDir, const gp_Dir& dir, bool hasPt, const gp_Pnt& pt);
+
+    // 记录"最近一次显示的对象"的 JSON Section 截面轮廓数据（文件原始数据，不含
+    // XOFFSET/YOFFSET 平移），属性页"截面轮廓"直接按该数据绘制 2D 预览。
+    // 需紧跟对应的 DisplayShape 调用。
+    void SetLastShapeSectionProfile(const SectionProfileData& profile);
 
     void RemoveAll();                                   // 清空已显示对象
     void FitAll();                                      // 全图适配并刷新
@@ -178,6 +186,7 @@ private:
     Handle(AIS_Shape)                m_groundGrid; // 默认地面网格（灰色虚线，不参与拾取/适配）
     std::map<const AIS_InteractiveObject*, std::string> m_names; // 对象名称（属性页显示）
     std::map<const AIS_InteractiveObject*, FrontPlaneInfo> m_frontPlanes; // 对象前置平面（属性页显示）
+    std::map<const AIS_InteractiveObject*, SectionProfileData> m_sectionProfiles; // 对象 Section 截面轮廓（属性页显示）
     std::vector<TopoDS_Shape>        m_axonometricShapes; // 轴测图导出模型
     std::vector<CabinetInfo>         m_cabinets;          // 已导入的柜体信息（分组数据来源）
     std::vector<Handle(AIS_TextLabel)> m_groupLabels;     // 分组编号文字（重新分组时先清除）

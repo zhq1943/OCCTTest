@@ -4762,6 +4762,16 @@ static void AppendFrontPlane(std::vector<JsonFrontPlaneInfo>* outFrontPlanes,
     outFrontPlanes->push_back(frontPlane);
 }
 
+// 追加一条 Section 截面轮廓数据到输出数组，保持与 shapes 一一对应
+// （outSectionProfiles 为空时不做任何事）。非 Sweep 对象传 NULL，对应空段集。
+static void AppendSectionProfile(std::vector<SectionProfileData>* outSectionProfiles,
+                                 const SectionProfileData* section = NULL)
+{
+    if (outSectionProfiles == NULL)
+        return;
+    outSectionProfiles->push_back(section != NULL ? *section : SectionProfileData());
+}
+
 // 解析 Prism/Sweep 的段条目（3D）：Segment 或 Arc（Center/Radius/PlaneNormalDir/Start/End）。
 // 圆弧方向约定：绕 PlaneNormalDir 逆时针由 Start 到 End（数据实测均满足该约定）。
 static bool ParseJsonPolySeg3D(const nlohmann::json& o, SweepPathSeg& seg, const std::string& what)
@@ -5113,9 +5123,12 @@ static TopoDS_Shape BuildPrismNodeSolid(const nlohmann::json& prismObj,
 // XOFFSET/YOFFSET：截面先在自身 XOY 平面内平移，再生成扫掠对象；
 //   仅当 |值| > 1e-5 时生效，否则视为 0（不移动）。
 // outSpine 可选：非空时回传该扫掠的脊线 wire（路径曲线本身），供视图红色置顶显示。
+// outSection 可选：非空时回传文件中的原始 Section 数据（未经 XOFFSET/YOFFSET 平移），
+// 供属性页"截面轮廓"直接按文件数据显示。
 static TopoDS_Shape BuildSweepNodeSolid(const nlohmann::json& sweepObj,
                                         const std::string& name, size_t index,
-                                        TopoDS_Shape* outSpine = NULL)
+                                        TopoDS_Shape* outSpine = NULL,
+                                        SectionProfileData* outSection = NULL)
 {
     const std::string tag = "[" + name + " #" + std::to_string(index) + "] ";
     if (!sweepObj.is_object() ||
@@ -5221,6 +5234,9 @@ static TopoDS_Shape BuildSweepNodeSolid(const nlohmann::json& sweepObj,
         std::cout << tag << "Section 缺少 PlaneNormal 或有效段" << std::endl;
         return TopoDS_Shape();
     }
+
+    // 文件原始 Section 数据（未施加 XOFFSET/YOFFSET）：供属性页"截面轮廓"直接显示
+    const std::vector<SectionSeg> rawSectionSegs = sectionSegs;
 
     // --- 截面 XY 偏移（SweepInfo.XOFFSET / YOFFSET）---
     // 有效性判据：|值| > 1e-5。有效时截面在自身 XOY 平面内整体平移后再扫掠；
@@ -5354,6 +5370,12 @@ static TopoDS_Shape BuildSweepNodeSolid(const nlohmann::json& sweepObj,
     }
     if (outSpine != NULL)
         *outSpine = spineWire;
+    if (outSection != NULL)
+    {
+        // 平面方位沿用建模用框架，段坐标取未平移的原始数据
+        *outSection = profile;
+        outSection->segments = rawSectionSegs;
+    }
     return shell;
 }
 
@@ -5425,12 +5447,14 @@ static TopoDS_Shape BuildBoxNodeSolid(const nlohmann::json& boxObj,
 // 递归遍历节点树：叶子（Prism/Box/Sweep）逐个建模追加，Component/Polymorphism 仅下钻。
 // outSpines 可选：非空时收集各 Sweep 节点的脊线 wire，供视图红色置顶显示。
 // outFrontPlanes 可选：非空时按对象顺序收集 ParamTable 前置平面信息（与 shapes 一一对应）。
+// outSectionProfiles 可选：非空时按对象顺序收集 Section 截面轮廓数据（与 shapes 一一对应）。
 static void CollectCabinetNodeShapes(const nlohmann::json& node,
                                      std::vector<TopoDS_Shape>& shapes,
                                      std::vector<std::string>& names,
                                      size_t& prismIdx, size_t& boxIdx, size_t& sweepIdx,
                                      std::vector<TopoDS_Shape>* outSpines,
                                      std::vector<JsonFrontPlaneInfo>* outFrontPlanes,
+                                     std::vector<SectionProfileData>* outSectionProfiles,
                                      int& okCount, int& failCount)
 {
     if (!node.is_object())
@@ -5448,6 +5472,7 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
             shapes.push_back(s);
             names.push_back(name);
             AppendFrontPlane(outFrontPlanes, node["Prism"]);
+            AppendSectionProfile(outSectionProfiles);
             ++okCount;
         }
         else
@@ -5467,6 +5492,7 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
             shapes.push_back(s);
             names.push_back(name);
             AppendFrontPlane(outFrontPlanes, node["Box"]);
+            AppendSectionProfile(outSectionProfiles);
             ++okCount;
         }
         else
@@ -5485,8 +5511,10 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
         ++sweepIdx;
         const std::string name = "Sweep #" + std::to_string(sweepIdx);
         TopoDS_Shape spine;
+        SectionProfileData section;
         TopoDS_Shape s = BuildSweepNodeSolid(sweepObj, name, sweepIdx,
-                                             (outSpines != NULL) ? &spine : NULL);
+                                             (outSpines != NULL) ? &spine : NULL,
+                                             (outSectionProfiles != NULL) ? &section : NULL);
         if (!s.IsNull())
         {
             shapes.push_back(s);
@@ -5494,6 +5522,7 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
             if (outSpines != NULL && !spine.IsNull())
                 outSpines->push_back(spine);
             AppendFrontPlane(outFrontPlanes, sweepObj);
+            AppendSectionProfile(outSectionProfiles, &section);
             ++okCount;
         }
         else
@@ -5513,7 +5542,7 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
             for (size_t ci = 0; ci < group.size(); ++ci)
                 CollectCabinetNodeShapes(group[ci], shapes, names,
                                          prismIdx, boxIdx, sweepIdx, outSpines,
-                                         outFrontPlanes, okCount, failCount);
+                                         outFrontPlanes, outSectionProfiles, okCount, failCount);
         }
     }
 }
@@ -5565,12 +5594,14 @@ static void ParseJsonCabinetInfo(const nlohmann::json& cab, CabinetInfo& out)
 // outSpineWires 可选：非空时回传各 Sweep 节点的脊线 wire（路径曲线），供视图红色置顶显示。
 // outFrontPlanes 可选：非空时回传各对象 ParamTable 的前置平面信息（与 shapes 一一对应）。
 // outCabinets 可选：非空时回传各 Cabinet 的摘要信息（label / 名称 / 前置平面 / 标注位置）。
+// outSectionProfiles 可选：非空时按对象顺序回传 Section 截面轮廓数据（与 shapes 一一对应）。
 // 返回：0=全部成功；-1=读取/解析失败或存在建模失败条目。
 int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                     std::vector<std::string>& names,
                     std::vector<TopoDS_Shape>* outSpineWires,
                     std::vector<JsonFrontPlaneInfo>* outFrontPlanes,
-                    std::vector<CabinetInfo>* outCabinets)
+                    std::vector<CabinetInfo>* outCabinets,
+                    std::vector<SectionProfileData>* outSectionProfiles)
 {
     std::cout << "\n--- JSON 新结构测试（Cabinent/Children，文件: " << file << "）---" << std::endl;
     shapes.clear();
@@ -5581,6 +5612,8 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
         outFrontPlanes->clear();
     if (outCabinets != NULL)
         outCabinets->clear();
+    if (outSectionProfiles != NULL)
+        outSectionProfiles->clear();
 
     std::string text;
     if (!ReadJsonTextAutoEncoding(file, text))
@@ -5662,7 +5695,8 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                         for (size_t ni = 0; ni < group.size(); ++ni)
                             CollectCabinetNodeShapes(group[ni], shapes, names,
                                                      prismIdx, boxIdx, sweepIdx, outSpineWires,
-                                                     outFrontPlanes, okCount, failCount);
+                                                     outFrontPlanes, outSectionProfiles,
+                                                     okCount, failCount);
                     }
                 }
                 // 编号文字位置 = 本柜体全部几何的包围盒中心（柜体无几何时不可标注）
@@ -5713,6 +5747,7 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                 shapes.push_back(gshape);
                 names.push_back("Ground #" + std::to_string(groundIdx));
                 AppendFrontPlane(outFrontPlanes, elem);
+                AppendSectionProfile(outSectionProfiles);
                 ++groundCount;
             }
             else
@@ -5741,6 +5776,7 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                 shapes.push_back(fshape);
                 names.push_back("FaceInfo #" + std::to_string(faceIdx));
                 AppendFrontPlane(outFrontPlanes, elem);
+                AppendSectionProfile(outSectionProfiles);
                 ++faceCount;
             }
             else

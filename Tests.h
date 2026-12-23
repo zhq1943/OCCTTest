@@ -272,11 +272,15 @@ int JsonBoxTest(const char* file, std::vector<TopoDS_Shape>& boxShapes,
 // 供属性页显示 FrontPlnDir / FrontPlnPt。
 // outCabinets 可选：非空时回传各 Cabinet 的摘要信息（label / 名称 / 前置平面 / 标注位置），
 // 供"分组"算法与编号显示使用；导入后不再需要重新解析文件。
+// outSectionProfiles 可选：非空时回传各对象的 Section 截面轮廓数据（与 shapes 一一对应），
+// Sweep 对象为文件中的原始 Section（不含 XOFFSET/YOFFSET 平移），其余对象 segments 为空；
+// 供属性页"截面轮廓"直接按文件数据绘制，不再从扫掠壳端盖面提取。
 int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                     std::vector<std::string>& names,
                     std::vector<TopoDS_Shape>* outSpineWires = NULL,
                     std::vector<JsonFrontPlaneInfo>* outFrontPlanes = NULL,
-                    std::vector<CabinetInfo>* outCabinets = NULL);
+                    std::vector<CabinetInfo>* outCabinets = NULL,
+                    std::vector<SectionProfileData>* outSectionProfiles = NULL);
 int ShapeClassTest();
 int CombineBoxTest();
 int ExpandBoxTest();
