@@ -41,6 +41,8 @@
 #include <string>
 #include <vector>
 
+#include "Tests.h"      // JsonFrontPlaneInfo（JSON ParamTable 前置平面信息）
+
 // 文件导入结果：成功 / 内容格式错误 / 未知文件类型
 enum class ImportResult
 {
@@ -52,10 +54,12 @@ enum class ImportResult
 // 按扩展名导入几何文件：txt/json 按 JSON 格式解析建模（参考 JsonCabinetTest）。
 // 成功时 shapes/names 非空且一一对应；失败时两者清空。
 // outSpineWires 可选：非空时回传各 Sweep 节点的脊线 wire（路径曲线），供视图红色置顶显示。
+// outFrontPlanes 可选：非空时回传各对象的 ParamTable 前置平面信息（与 shapes 一一对应）。
 ImportResult ImportGeometryFile(const char* path,
                                 std::vector<TopoDS_Shape>& shapes,
                                 std::vector<std::string>& names,
-                                std::vector<TopoDS_Shape>* outSpineWires = NULL);
+                                std::vector<TopoDS_Shape>* outSpineWires = NULL,
+                                std::vector<JsonFrontPlaneInfo>* outFrontPlanes = NULL);
 
 class COCCTViewer
 {
@@ -83,6 +87,15 @@ public:
     void DisplayText(const gp_Pnt& position, const TCollection_AsciiString& text,
                      const Quantity_Color& color, double height = 22.0,
                      const char* name = NULL);
+
+    // 显示默认地面网格：位于原点、法向 +Z（向上）的超大平面（代表地面），
+    // 网格密度固定为 density 格（默认 100），网格线以灰色虚线绘制；
+    // 网格仅作视觉参考，不参与拾取，也不参与 FitAll 适配
+    void DisplayGroundGrid(double size = 200000.0, int density = 100);
+
+    // 记录"最近一次显示的对象"的 JSON 参数表前置平面信息（ParamTable.FrontPlnDir /
+    // ParamTable.FrontPlnPt），属性页据此显示对应条目。需紧跟对应的 DisplayShape 调用。
+    void SetLastShapeFrontPlane(bool hasDir, const gp_Dir& dir, bool hasPt, const gp_Pnt& pt);
 
     void RemoveAll();                                   // 清空已显示对象
     void FitAll();                                      // 全图适配并刷新
@@ -134,6 +147,15 @@ private:
     void onSize();
 
 private:
+    // 属性页附加信息：JSON 参数表中的前置平面（法向 + 平面上一点）
+    struct FrontPlaneInfo
+    {
+        bool   hasDir = false;
+        gp_Dir dir;
+        bool   hasPt = false;
+        gp_Pnt pt;
+    };
+
     HWND m_hWnd;                                 // Win32 窗口句柄
     HMENU m_hMenu;                               // 窗口菜单栏
 
@@ -145,7 +167,9 @@ private:
     Handle(WNT_Window)               m_ntWindow; // 渲染目标窗口封装
 
     std::vector<Handle(AIS_Shape)>   m_displayed;// 已显示的模型对象
+    Handle(AIS_Shape)                m_groundGrid; // 默认地面网格（灰色虚线，不参与拾取/适配）
     std::map<const AIS_InteractiveObject*, std::string> m_names; // 对象名称（属性页显示）
+    std::map<const AIS_InteractiveObject*, FrontPlaneInfo> m_frontPlanes; // 对象前置平面（属性页显示）
     std::vector<TopoDS_Shape>        m_axonometricShapes; // 轴测图导出模型
 
     bool m_imguiReady;                           // ImGui 是否已初始化

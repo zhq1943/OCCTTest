@@ -25,6 +25,9 @@
 // 属性页所需：包围盒与拓扑统计
 #include <Bnd_Box.hxx>
 #include <BRepBndLib.hxx>
+#include <BRep_Builder.hxx>
+#include <BRepBuilderAPI_MakeEdge.hxx>
+#include <TopoDS_Compound.hxx>
 #include <TopAbs.hxx>
 #include <TopExp_Explorer.hxx>
 // 属性页“截面轮廓”：从扫掠壳的平面端盖提取外环并离散为 2D 折线
@@ -205,6 +208,9 @@ bool COCCTViewer::initOCCT()
     Handle(Prs3d_Drawer) hovStyle = m_context->HighlightStyle();
     hovStyle->SetColor(Quantity_Color(Quantity_NOC_CYAN1));
     m_context->SetHighlightStyle(hovStyle);
+
+    // 场景默认地面网格（原点、法向 +Z、固定 100 格、灰色虚线）
+    DisplayGroundGrid();
     return true;
 }
 
@@ -230,6 +236,7 @@ void COCCTViewer::destroy()
     }
     m_displayed.clear();
     m_names.clear();
+    m_frontPlanes.clear();
     m_context.Nullify();
     m_view.Nullify();
     m_viewer.Nullify();
@@ -392,6 +399,72 @@ void COCCTViewer::DisplayText(const gp_Pnt& position, const TCollection_AsciiStr
 }
 
 // ----------------------------------------------------------------------------
+// 默认地面网格：以原点为中心、法向 +Z（向上）的巨大平面，固定 density 格，
+// 网格线灰色虚线绘制；仅作视觉参考，不参与拾取，也不参与 FitAll 适配
+void COCCTViewer::DisplayGroundGrid(double size, int density)
+{
+    if (m_context.IsNull() || size <= 0.0 || density <= 0)
+    {
+        return;
+    }
+
+    // 已存在则先擦除，避免重复叠加
+    if (!m_groundGrid.IsNull())
+    {
+        m_context->Remove(m_groundGrid, Standard_False);
+        m_groundGrid.Nullify();
+    }
+
+    const double half = size * 0.5;                          // 网格半边长（超大范围）
+    const double step = size / static_cast<double>(density); // 格距 = 总尺寸 / 网格密度
+
+    // 逐条生成网格线（XOY 平面、z=0），组装为一个复合形状整体显示
+    BRep_Builder builder;
+    TopoDS_Compound grid;
+    builder.MakeCompound(grid);
+    for (int i = 0; i <= density; ++i)
+    {
+        const double t = -half + step * i;
+        // 平行 Y 轴（x = t 固定）
+        builder.Add(grid, BRepBuilderAPI_MakeEdge(gp_Pnt(t, -half, 0.0),
+                                                 gp_Pnt(t, half, 0.0)).Edge());
+        // 平行 X 轴（y = t 固定）
+        builder.Add(grid, BRepBuilderAPI_MakeEdge(gp_Pnt(-half, t, 0.0),
+                                                 gp_Pnt(half, t, 0.0)).Edge());
+    }
+
+    Handle(AIS_Shape) aisGrid = new AIS_Shape(grid);
+    const Quantity_Color gridColor(Quantity_NOC_GRAY50);    // 灰色，与地面线一致
+    aisGrid->SetColor(gridColor);
+    aisGrid->SetDisplayMode(AIS_WireFrame);
+    // 灰色虚线：线框（WireAspect）与边界线（LineAspect）同时设为虚线
+    Handle(Prs3d_LineAspect) dashAspect = new Prs3d_LineAspect(gridColor, Aspect_TOL_DASH, 1.0);
+    aisGrid->Attributes()->SetWireAspect(dashAspect);
+    aisGrid->Attributes()->SetLineAspect(dashAspect);
+    m_context->Display(aisGrid, Standard_False);
+
+    // 仅作参考：不参与拾取，避免鼠标点选误中巨大网格
+    m_context->Deactivate(aisGrid);
+    m_groundGrid = aisGrid;
+}
+
+// ----------------------------------------------------------------------------
+// 记录最近一次显示对象的 JSON 参数表前置平面信息，供属性页显示
+void COCCTViewer::SetLastShapeFrontPlane(bool hasDir, const gp_Dir& dir,
+                                         bool hasPt, const gp_Pnt& pt)
+{
+    if (m_displayed.empty() || m_displayed.back().IsNull())
+    {
+        return;
+    }
+    FrontPlaneInfo& info = m_frontPlanes[m_displayed.back().get()];
+    info.hasDir = hasDir;
+    info.dir    = dir;
+    info.hasPt  = hasPt;
+    info.pt     = pt;
+}
+
+// ----------------------------------------------------------------------------
 void COCCTViewer::RemoveAll()
 {
     if (m_context.IsNull())
@@ -401,6 +474,12 @@ void COCCTViewer::RemoveAll()
     m_context->EraseAll(Standard_False);
     m_displayed.clear();
     m_names.clear();
+    m_frontPlanes.clear();
+    // 地面网格不属于模型数据，清空后重新显示，保持场景始终有地面参考
+    if (!m_groundGrid.IsNull())
+    {
+        m_context->Display(m_groundGrid, Standard_False);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -410,7 +489,24 @@ void COCCTViewer::FitAll()
     {
         return;
     }
-    m_view->FitAll();
+    // 仅按实际模型（m_displayed）计算包围盒：超大地面网格不参与适配，
+    // 否则模型会被压缩成一个点
+    Bnd_Box box;
+    for (size_t i = 0; i < m_displayed.size(); ++i)
+    {
+        if (!m_displayed[i].IsNull() && !m_displayed[i]->Shape().IsNull())
+        {
+            BRepBndLib::Add(m_displayed[i]->Shape(), box);
+        }
+    }
+    if (!box.IsVoid())
+    {
+        m_view->FitAll(box, 0.01);
+    }
+    else
+    {
+        m_view->FitAll();
+    }
     m_view->Redraw();
 }
 
@@ -461,13 +557,18 @@ void COCCTViewer::SetAxonometricShapes(const std::vector<TopoDS_Shape>& shapes)
 ImportResult ImportGeometryFile(const char* path,
                                 std::vector<TopoDS_Shape>& shapes,
                                 std::vector<std::string>& names,
-                                std::vector<TopoDS_Shape>* outSpineWires)
+                                std::vector<TopoDS_Shape>* outSpineWires,
+                                std::vector<JsonFrontPlaneInfo>* outFrontPlanes)
 {
     shapes.clear();
     names.clear();
     if (outSpineWires != NULL)
     {
         outSpineWires->clear();
+    }
+    if (outFrontPlanes != NULL)
+    {
+        outFrontPlanes->clear();
     }
     if (path == NULL || path[0] == '\0')
     {
@@ -480,7 +581,7 @@ ImportResult ImportGeometryFile(const char* path,
         return ImportResult::UnknownType;
     }
 
-    if (JsonCabinetTest(path, shapes, names, outSpineWires) != 0 || shapes.empty())
+    if (JsonCabinetTest(path, shapes, names, outSpineWires, outFrontPlanes) != 0 || shapes.empty())
     {
         return ImportResult::FormatError;
     }
@@ -513,7 +614,9 @@ void COCCTViewer::onImport()
     std::vector<std::string> names;
     // 扫掠节点的脊线（3D 路径曲线，红色置顶显示，不计算遮挡）
     std::vector<TopoDS_Shape> spineWires;
-    const ImportResult result = ImportGeometryFile(pathA, shapes, names, &spineWires);
+    // 各对象 ParamTable 的前置平面信息（FrontPlnDir / FrontPlnPt，属性页显示）
+    std::vector<JsonFrontPlaneInfo> frontPlanes;
+    const ImportResult result = ImportGeometryFile(pathA, shapes, names, &spineWires, &frontPlanes);
     if (result == ImportResult::UnknownType)
     {
         MessageBoxW(m_hWnd, L"未知文件类型，导入失败", L"导入", MB_ICONERROR | MB_OK);
@@ -543,6 +646,14 @@ void COCCTViewer::onImport()
             DisplayShape(shapes[i], Quantity_Color(Quantity_NOC_YELLOW), AIS_WireFrame, namePtr);
         else
             DisplayShape(shapes[i], Quantity_Color(Quantity_NOC_STEELBLUE), AIS_Shaded, namePtr);
+
+        // 该对象的 JSON 参数表前置平面（FrontPlnDir / FrontPlnPt）进入属性页
+        if (i < frontPlanes.size())
+        {
+            const JsonFrontPlaneInfo& frontPlane = frontPlanes[i];
+            SetLastShapeFrontPlane(frontPlane.hasDir, frontPlane.dir,
+                                   frontPlane.hasPt, frontPlane.pt);
+        }
     }
     // 扫掠脊线：红色线框置于顶层显示，不做遮挡计算（不做 HLR 消隐），
     // 位于扫掠体内部的脊线段同样完整可见
@@ -1340,6 +1451,33 @@ void COCCTViewer::drawPropertyPanel()
     ImGui::Text(u8"选中数量：%d", m_context->NbSelected());
 
     ImGui::Separator();
+
+    // ---- JSON 参数表：前置平面（ParamTable.FrontPlnDir / ParamTable.FrontPlnPt）----
+    std::map<const AIS_InteractiveObject*, FrontPlaneInfo>::const_iterator frontIt =
+        m_frontPlanes.find(sel.get());
+    if (frontIt != m_frontPlanes.end() &&
+        (frontIt->second.hasDir || frontIt->second.hasPt))
+    {
+        const FrontPlaneInfo& frontPlane = frontIt->second;
+        if (ImGui::CollapsingHeader(u8"前置平面", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            if (frontPlane.hasDir)
+                ImGui::Text(u8"FrontPlnDir：%.6g, %.6g, %.6g",
+                            static_cast<double>(frontPlane.dir.X()),
+                            static_cast<double>(frontPlane.dir.Y()),
+                            static_cast<double>(frontPlane.dir.Z()));
+            else
+                ImGui::TextWrapped(u8"FrontPlnDir：未提供");
+            if (frontPlane.hasPt)
+                ImGui::Text(u8"FrontPlnPt：%.6g, %.6g, %.6g",
+                            static_cast<double>(frontPlane.pt.X()),
+                            static_cast<double>(frontPlane.pt.Y()),
+                            static_cast<double>(frontPlane.pt.Z()));
+            else
+                ImGui::TextWrapped(u8"FrontPlnPt：未提供");
+        }
+        ImGui::Separator();
+    }
 
     // ---- 几何属性（仅 AIS_Shape 有拓扑形状）----
     Handle(AIS_Shape) aisShape = Handle(AIS_Shape)::DownCast(sel);

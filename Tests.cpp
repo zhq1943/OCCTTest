@@ -4708,6 +4708,57 @@ static std::string JsonParamName(const nlohmann::json& obj)
     return std::string();
 }
 
+// 解析节点 ParamTable 中的前置平面字段：FrontPlnDir（法向）与 FrontPlnPt（平面上一点）。
+// 两个字段独立解析：某个字段缺失或非法时只把对应的 has 标记置 false，不影响另一个字段。
+static void ParseJsonFrontPlane(const nlohmann::json& obj, JsonFrontPlaneInfo& out)
+{
+    out.hasDir = false;
+    out.hasPt = false;
+    if (!obj.is_object() || !obj.contains("ParamTable") || !obj["ParamTable"].is_object())
+        return;
+    const nlohmann::json& paramTable = obj["ParamTable"];
+
+    if (paramTable.contains("FrontPlnDir") && paramTable["FrontPlnDir"].is_object())
+    {
+        gp_Pnt dirPnt;
+        if (ParseJsonPointCI(paramTable["FrontPlnDir"], dirPnt, "ParamTable.FrontPlnDir"))
+        {
+            const gp_Vec dirVec(dirPnt.XYZ());
+            const double len = dirVec.Magnitude();
+            if (len > 1e-9)
+            {
+                out.dir = gp_Dir(dirVec.X() / len, dirVec.Y() / len, dirVec.Z() / len);
+                out.hasDir = true;
+            }
+            else
+            {
+                std::cout << "JSON错误：ParamTable.FrontPlnDir 为零向量，忽略该字段" << std::endl;
+            }
+        }
+    }
+
+    if (paramTable.contains("FrontPlnPt") && paramTable["FrontPlnPt"].is_object())
+    {
+        gp_Pnt ptPnt;
+        if (ParseJsonPointCI(paramTable["FrontPlnPt"], ptPnt, "ParamTable.FrontPlnPt"))
+        {
+            out.pt = ptPnt;
+            out.hasPt = true;
+        }
+    }
+}
+
+// 追加一条前置平面信息到输出数组（outFrontPlanes 为空时不做任何事）
+static void AppendFrontPlane(std::vector<JsonFrontPlaneInfo>* outFrontPlanes,
+                             const nlohmann::json& nodeObj)
+{
+    if (outFrontPlanes == NULL)
+        return;
+    JsonFrontPlaneInfo frontPlane;
+    ParseJsonFrontPlane(nodeObj, frontPlane);
+    outFrontPlanes->push_back(frontPlane);
+}
+
 // 解析 Prism/Sweep 的段条目（3D）：Segment 或 Arc（Center/Radius/PlaneNormalDir/Start/End）。
 // 圆弧方向约定：绕 PlaneNormalDir 逆时针由 Start 到 End（数据实测均满足该约定）。
 static bool ParseJsonPolySeg3D(const nlohmann::json& o, SweepPathSeg& seg, const std::string& what)
@@ -5051,9 +5102,13 @@ static TopoDS_Shape BuildPrismNodeSolid(const nlohmann::json& prismObj,
 }
 
 // Sweep 节点 -> 扫掠壳。
+// 入参为节点内的扫掠对象（新数据键名 "SweepInfo"，兼容旧键名 "Sweep"）：
+//   {"Section":[...],"Sweep":[...],"XOFFSET":..,"YOFFSET":..}
 // Section 为局部 2D 坐标（x,y 作 U/V），按旧 BuildSolidFromJsonItem 约定放置：
 //   截面法向 = 路径首段切向 T，U = 扫掠平面法向 × T，V = T × U；
 // 路径按 3D 段（Segment/Arc）建模；StartAng/EndAng 忽略（本数据恒为 0）。
+// XOFFSET/YOFFSET：截面先在自身 XOY 平面内平移，再生成扫掠对象；
+//   仅当 |值| > 1e-5 时生效，否则视为 0（不移动）。
 // outSpine 可选：非空时回传该扫掠的脊线 wire（路径曲线本身），供视图红色置顶显示。
 static TopoDS_Shape BuildSweepNodeSolid(const nlohmann::json& sweepObj,
                                         const std::string& name, size_t index,
@@ -5162,6 +5217,39 @@ static TopoDS_Shape BuildSweepNodeSolid(const nlohmann::json& sweepObj,
     {
         std::cout << tag << "Section 缺少 PlaneNormal 或有效段" << std::endl;
         return TopoDS_Shape();
+    }
+
+    // --- 截面 XY 偏移（SweepInfo.XOFFSET / YOFFSET）---
+    // 有效性判据：|值| > 1e-5。有效时截面在自身 XOY 平面内整体平移后再扫掠；
+    // 无效（含数据中未初始化的极小值，如 6.95e-310）按 0 处理，截面保持原位。
+    const double offsetEps = 1.0e-5;
+    double xOffset = 0.0, yOffset = 0.0;
+    if (sweepObj.contains("XOFFSET") && sweepObj["XOFFSET"].is_number())
+    {
+        const double v = sweepObj["XOFFSET"].get<double>();
+        if (fabs(v) > offsetEps)
+            xOffset = v;
+    }
+    if (sweepObj.contains("YOFFSET") && sweepObj["YOFFSET"].is_number())
+    {
+        const double v = sweepObj["YOFFSET"].get<double>();
+        if (fabs(v) > offsetEps)
+            yOffset = v;
+    }
+    if (fabs(xOffset) > 0.0 || fabs(yOffset) > 0.0)
+    {
+        auto shiftPt = [&](gp_Pnt2d& p) {
+            p.SetX(p.X() + xOffset);
+            p.SetY(p.Y() + yOffset);
+        };
+        for (size_t i = 0; i < sectionSegs.size(); ++i)
+        {
+            shiftPt(sectionSegs[i].lineStart);
+            shiftPt(sectionSegs[i].lineEnd);
+            shiftPt(sectionSegs[i].arcCenter);
+        }
+        std::cout << tag << "截面按 XOFFSET=" << xOffset << " YOFFSET=" << yOffset
+                  << " 在截面 XOY 平面内平移" << std::endl;
     }
 
     // --- Sweep 路径：PlaneNormal + Segment/Arc（3D），忽略 StartAng/EndAng ---
@@ -5333,11 +5421,13 @@ static TopoDS_Shape BuildBoxNodeSolid(const nlohmann::json& boxObj,
 
 // 递归遍历节点树：叶子（Prism/Box/Sweep）逐个建模追加，Component/Polymorphism 仅下钻。
 // outSpines 可选：非空时收集各 Sweep 节点的脊线 wire，供视图红色置顶显示。
+// outFrontPlanes 可选：非空时按对象顺序收集 ParamTable 前置平面信息（与 shapes 一一对应）。
 static void CollectCabinetNodeShapes(const nlohmann::json& node,
                                      std::vector<TopoDS_Shape>& shapes,
                                      std::vector<std::string>& names,
                                      size_t& prismIdx, size_t& boxIdx, size_t& sweepIdx,
                                      std::vector<TopoDS_Shape>* outSpines,
+                                     std::vector<JsonFrontPlaneInfo>* outFrontPlanes,
                                      int& okCount, int& failCount)
 {
     if (!node.is_object())
@@ -5354,6 +5444,7 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
         {
             shapes.push_back(s);
             names.push_back(name);
+            AppendFrontPlane(outFrontPlanes, node["Prism"]);
             ++okCount;
         }
         else
@@ -5372,6 +5463,7 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
         {
             shapes.push_back(s);
             names.push_back(name);
+            AppendFrontPlane(outFrontPlanes, node["Box"]);
             ++okCount;
         }
         else
@@ -5379,12 +5471,18 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
             ++failCount;
         }
     }
-    else if (node.contains("Sweep") && node["Sweep"].is_object())
+    // Sweep 节点：新数据结构键名为 "SweepInfo"（内部含 Section/Sweep/XOFFSET/YOFFSET），
+    // 同时兼容旧数据的键名 "Sweep"。
+    else if ((node.contains("SweepInfo") && node["SweepInfo"].is_object()) ||
+             (node.contains("Sweep")     && node["Sweep"].is_object()))
     {
+        const nlohmann::json& sweepObj = (node.contains("SweepInfo") && node["SweepInfo"].is_object())
+                                         ? node["SweepInfo"]
+                                         : node["Sweep"];
         ++sweepIdx;
         const std::string name = "Sweep #" + std::to_string(sweepIdx);
         TopoDS_Shape spine;
-        TopoDS_Shape s = BuildSweepNodeSolid(node["Sweep"], name, sweepIdx,
+        TopoDS_Shape s = BuildSweepNodeSolid(sweepObj, name, sweepIdx,
                                              (outSpines != NULL) ? &spine : NULL);
         if (!s.IsNull())
         {
@@ -5392,6 +5490,7 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
             names.push_back(name);
             if (outSpines != NULL && !spine.IsNull())
                 outSpines->push_back(spine);
+            AppendFrontPlane(outFrontPlanes, sweepObj);
             ++okCount;
         }
         else
@@ -5411,23 +5510,27 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
             for (size_t ci = 0; ci < group.size(); ++ci)
                 CollectCabinetNodeShapes(group[ci], shapes, names,
                                          prismIdx, boxIdx, sweepIdx, outSpines,
-                                         okCount, failCount);
+                                         outFrontPlanes, okCount, failCount);
         }
     }
 }
 
 // 新 test6.txt 结构测试入口：自动识别编码 -> 解析 -> 递归遍历建模 -> 输出 shapes/names。
 // outSpineWires 可选：非空时回传各 Sweep 节点的脊线 wire（路径曲线），供视图红色置顶显示。
+// outFrontPlanes 可选：非空时回传各对象 ParamTable 的前置平面信息（与 shapes 一一对应）。
 // 返回：0=全部成功；-1=读取/解析失败或存在建模失败条目。
 int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                     std::vector<std::string>& names,
-                    std::vector<TopoDS_Shape>* outSpineWires)
+                    std::vector<TopoDS_Shape>* outSpineWires,
+                    std::vector<JsonFrontPlaneInfo>* outFrontPlanes)
 {
     std::cout << "\n--- JSON 新结构测试（Cabinent/Children，文件: " << file << "）---" << std::endl;
     shapes.clear();
     names.clear();
     if (outSpineWires != NULL)
         outSpineWires->clear();
+    if (outFrontPlanes != NULL)
+        outFrontPlanes->clear();
 
     std::string text;
     if (!ReadJsonTextAutoEncoding(file, text))
@@ -5480,7 +5583,7 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                         for (size_t ni = 0; ni < group.size(); ++ni)
                             CollectCabinetNodeShapes(group[ni], shapes, names,
                                                      prismIdx, boxIdx, sweepIdx, outSpineWires,
-                                                     okCount, failCount);
+                                                     outFrontPlanes, okCount, failCount);
                     }
                 }
             }
@@ -5508,6 +5611,7 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                 ++groundIdx;
                 shapes.push_back(gshape);
                 names.push_back("Ground #" + std::to_string(groundIdx));
+                AppendFrontPlane(outFrontPlanes, elem);
                 ++groundCount;
             }
             else
@@ -5535,6 +5639,7 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                 ++faceIdx;
                 shapes.push_back(fshape);
                 names.push_back("FaceInfo #" + std::to_string(faceIdx));
+                AppendFrontPlane(outFrontPlanes, elem);
                 ++faceCount;
             }
             else
@@ -5566,6 +5671,21 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
 
     if (outSpineWires != NULL)
         std::cout << "扫掠脊线生成完成：脊线数=" << outSpineWires->size() << std::endl;
+
+    // 前置平面信息统计（与对象一一对应；两个字段各自计数，便于确认 JSON 读取流程）
+    if (outFrontPlanes != NULL)
+    {
+        size_t dirCount = 0, ptCount = 0;
+        for (size_t i = 0; i < outFrontPlanes->size(); ++i)
+        {
+            if ((*outFrontPlanes)[i].hasDir)
+                ++dirCount;
+            if ((*outFrontPlanes)[i].hasPt)
+                ++ptCount;
+        }
+        std::cout << "前置平面信息：条目=" << outFrontPlanes->size()
+                  << " FrontPlnDir=" << dirCount << " FrontPlnPt=" << ptCount << std::endl;
+    }
 
     return failCount == 0 ? 0 : -1;
 }

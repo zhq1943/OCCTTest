@@ -154,6 +154,18 @@ struct JsonBoxItem
     int    groupID; //组ID
 };
 
+// JSON 节点参数表中的前置平面信息（ParamTable.FrontPlnDir / ParamTable.FrontPlnPt）
+// 数据来源：{"ParamTable":{"FrontPlnDir":{x,y,z},"FrontPlnPt":{x,y,z}, ...}}
+// FrontPlnDir 为前置平面法向，FrontPlnPt 为前置平面上的一点；
+// 两个字段各自独立解析，缺失或非法时仅对应 has 标记为 false。
+struct JsonFrontPlaneInfo
+{
+    bool   hasDir = false;  // 是否解析到 FrontPlnDir
+    gp_Dir dir;             // 前置平面法向（已归一化）
+    bool   hasPt = false;   // 是否解析到 FrontPlnPt
+    gp_Pnt pt;              // 前置平面上一点
+};
+
 // JSON 线框条目统一容器
 struct JsonWireItem
 {
@@ -234,9 +246,12 @@ int JsonBoxTest(const char* file, std::vector<TopoDS_Shape>& boxShapes,
 // Component/Polymorphism 仅作为容器继续下钻；Ground/FaceInfo 按顶层条目各生成一组 3D 线段。
 // 所有结果依次追加到 shapes，对象名并行追加到 names（取 ParamTable.Name，缺失时按类型兜底）。
 // outSpineWires 可选：非空时回传各 Sweep 节点的脊线 wire（路径曲线），供视图红色置顶显示。
+// outFrontPlanes 可选：非空时回传各对象的 ParamTable 前置平面信息（与 shapes 一一对应），
+// 供属性页显示 FrontPlnDir / FrontPlnPt。
 int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                     std::vector<std::string>& names,
-                    std::vector<TopoDS_Shape>* outSpineWires = NULL);
+                    std::vector<TopoDS_Shape>* outSpineWires = NULL,
+                    std::vector<JsonFrontPlaneInfo>* outFrontPlanes = NULL);
 int ShapeClassTest();
 int CombineBoxTest();
 int ExpandBoxTest();

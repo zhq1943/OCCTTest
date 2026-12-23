@@ -10,10 +10,23 @@ int main(int argc, char** argv)
     {
         std::vector<TopoDS_Shape> importShapes;
         std::vector<std::string> importNames;
-        const ImportResult r = ImportGeometryFile(argv[2], importShapes, importNames);
+        std::vector<JsonFrontPlaneInfo> importFrontPlanes;
+        const ImportResult r = ImportGeometryFile(argv[2], importShapes, importNames,
+                                                 NULL, &importFrontPlanes);
         if (r == ImportResult::Success)
         {
-            std::cout << "导入成功：生成对象数=" << importShapes.size() << std::endl;
+            size_t dirCount = 0, ptCount = 0;
+            for (size_t i = 0; i < importFrontPlanes.size(); ++i)
+            {
+                if (importFrontPlanes[i].hasDir)
+                    ++dirCount;
+                if (importFrontPlanes[i].hasPt)
+                    ++ptCount;
+            }
+            std::cout << "导入成功：生成对象数=" << importShapes.size()
+                      << " 前置平面条目=" << importFrontPlanes.size()
+                      << "（FrontPlnDir=" << dirCount
+                      << " FrontPlnPt=" << ptCount << "）" << std::endl;
             return 0;
         }
         if (r == ImportResult::UnknownType)
@@ -80,7 +93,7 @@ int main(int argc, char** argv)
     // 收集 JSON 中的 FaceInfo 面轮廓线（3D 线段，黄色线框显示）
     std::vector<TopoDS_Shape> faceLines;
 
-    // 只针对 test6.txt 内的数据：不再加载 test3.txt 等其它测试数据文件
+    // 只针对 test10.txt 内的数据：不再加载 test3.txt 等其它测试数据文件
 
     // JSON 线框综合测试（test4.txt：Prism 棱柱 + Sweep 扫掠混合条目，逐条建模汇总）
     // 屏蔽，不用测试
@@ -114,13 +127,16 @@ int main(int argc, char** argv)
     //    }
     //}
 
-    // JSON 新结构测试（test6.txt：Cabinent/Children 多层 JSON，递归遍历所有 Children 叶子建模；
+    // JSON 新结构测试（test10.txt：Cabinet/Children 多层 JSON，递归遍历所有 Children 叶子建模；
     // shapes 与 names 一一对应，names 取 ParamTable.Name，供视图属性页显示）
     std::vector<TopoDS_Shape> cabinetShapes;
     std::vector<std::string> cabinetNames;
     // 扫掠节点的脊线（3D 路径曲线，视图中红色置顶显示，不计算遮挡）
     std::vector<TopoDS_Shape> cabinetSpineWires;
-    JsonCabinetTest("test6.txt", cabinetShapes, cabinetNames, &cabinetSpineWires);
+    // 各对象 ParamTable 的前置平面信息（FrontPlnDir / FrontPlnPt，与 cabinetShapes 一一对应）
+    std::vector<JsonFrontPlaneInfo> cabinetFrontPlanes;
+    JsonCabinetTest("test10.txt", cabinetShapes, cabinetNames, &cabinetSpineWires,
+                    &cabinetFrontPlanes);
 
     // 轴测图 PDF 测试（libharu）已屏蔽；需要输出 cabinet_axonometric.pdf 时取消下面注释
     // CabinetAxonometricPdfTest("test6.txt", "cabinet_axonometric.pdf", &cabinetShapes, &cabinetNames);
@@ -165,6 +181,14 @@ int main(int argc, char** argv)
                 else
                     viewer.DisplayShape(cabinetShapes[i], Quantity_Color(Quantity_NOC_STEELBLUE),
                                         AIS_Shaded, namePtr);
+
+                // 该对象的 JSON 参数表前置平面（FrontPlnDir / FrontPlnPt）进入属性页
+                if (i < cabinetFrontPlanes.size())
+                {
+                    const JsonFrontPlaneInfo& frontPlane = cabinetFrontPlanes[i];
+                    viewer.SetLastShapeFrontPlane(frontPlane.hasDir, frontPlane.dir,
+                                                  frontPlane.hasPt, frontPlane.pt);
+                }
             }
             // 扫掠脊线：红色线框置于顶层显示，不做遮挡计算（不做 HLR 消隐），
             // 位于扫掠体内部的脊线段同样完整可见
