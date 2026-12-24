@@ -27,6 +27,7 @@
 #include <AIS_Shape.hxx>
 #include <AIS_TextLabel.hxx>
 #include <TCollection_AsciiString.hxx>
+#include <TCollection_ExtendedString.hxx>
 #include <gp_Pnt.hxx>
 #include <Aspect_DisplayConnection.hxx>
 #include <OpenGl_GraphicDriver.hxx>
@@ -93,6 +94,11 @@ public:
                                       const TCollection_AsciiString& text,
                                       const Quantity_Color& color, double height = 22.0,
                                       const char* name = NULL);
+    // 同上，文本按 Unicode 传入（柜体名称等中文内容）
+    Handle(AIS_TextLabel) DisplayText(const gp_Pnt& position,
+                                      const TCollection_ExtendedString& text,
+                                      const Quantity_Color& color, double height = 22.0,
+                                      const char* name = NULL);
 
     // 显示默认地面网格：位于原点、法向 +Z（向上）的超大平面（代表地面），
     // 网格密度固定为 density 格（默认 100），网格线以灰色虚线绘制；
@@ -135,11 +141,14 @@ private:
     bool initOCCT();
     void destroy();
 
-    void createMenu();                              // 创建窗口菜单栏（文件 -> 导入；图纸 -> 轴测图；分组）
+    void createMenu();                              // 创建窗口菜单栏（文件 -> 导入；图纸 -> 轴测图/立面图；分组）
     void onImport();                                // 打开对话框选择文件，按 JSON 导入并显示
     void onExportAxonometric();                     // 保存对话框 + 轴测图导出
+    void onExportElevation();                       // 保存对话框 + 分组 + 立面图导出
     void onGroupCabinets();                         // 对已保存的柜体信息分组并显示组编号
     void clearGroupLabels();                        // 清除上一次分组显示的文字编号
+    void onShowCabinetNumbers();                    // 在视图中显示各 Cabinet 的编号/名称
+    void clearCabinetNumberLabels();                // 清除上一次显示的柜号文字
 
     // ---- ImGui 覆盖层（属性页） ----
     void initImGui();                               // 首次渲染时延迟初始化（需 GL 上下文就绪）
@@ -190,6 +199,7 @@ private:
     std::vector<TopoDS_Shape>        m_axonometricShapes; // 轴测图导出模型
     std::vector<CabinetInfo>         m_cabinets;          // 已导入的柜体信息（分组数据来源）
     std::vector<Handle(AIS_TextLabel)> m_groupLabels;     // 分组编号文字（重新分组时先清除）
+    std::vector<Handle(AIS_TextLabel)> m_cabinetNumberLabels; // 柜号文字（与分组编号相互独立）
 
     bool m_imguiReady;                           // ImGui 是否已初始化
     bool m_lDown;                                // 左键按下（旋转 / 单击选中）

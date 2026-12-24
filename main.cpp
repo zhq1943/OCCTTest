@@ -94,6 +94,28 @@ int main(int argc, char** argv)
         return (retPdf == 0 && retDxf == 0) ? 0 : -1;
     }
 
+    // 自动化验证入口（不打开界面）：
+    //   ProjectOCCT.exe --elev-test <输入JSON> <输出PDF> <输出DXF>
+    // 导入后先分组，再分别导出 PDF / DXF 立面图，用于确认合并排布与文字标注正常。
+    if (argc >= 5 && std::string(argv[1]) == "--elev-test")
+    {
+        std::vector<TopoDS_Shape> elevShapes;
+        std::vector<std::string> elevNames;
+        std::vector<CabinetInfo> elevCabinets;
+        JsonCabinetTest(argv[2], elevShapes, elevNames, NULL, NULL, &elevCabinets);
+        if (elevShapes.empty() || elevCabinets.empty())
+        {
+            std::cout << "立面图导出验证失败：未生成任何模型或柜体信息" << std::endl;
+            return -1;
+        }
+        CAlgorithm::GroupCabinets(elevCabinets);
+        const int retPdf = ExportElevationDrawings(elevShapes, elevCabinets, argv[3]);
+        const int retDxf = ExportElevationDrawings(elevShapes, elevCabinets, argv[4]);
+        std::cout << "立面图导出验证：PDF=" << (retPdf == 0 ? "OK" : "FAIL")
+                  << " DXF=" << (retDxf == 0 ? "OK" : "FAIL") << std::endl;
+        return (retPdf == 0 && retDxf == 0) ? 0 : -1;
+    }
+
     OCCT_Test();
 
     // 带孔棱柱测试：BuildFaceWithHoles 生成带孔面 + MakePrism 拉伸成棱柱

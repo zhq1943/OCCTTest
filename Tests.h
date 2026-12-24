@@ -184,6 +184,8 @@ struct CabinetInfo
     gp_Pnt boxMin;                     // 包围盒最小角点（供侧夹门交叉判定）
     gp_Pnt boxMax;                     // 包围盒最大角点
     int    groupID = 0;                // 分组编号：0=未分组，1=A，2=B …
+    size_t shapeBegin = 0;             // 本柜体几何在导入结果 shapes 中的起始下标
+    size_t shapeEnd = 0;               // 本柜体几何在导入结果 shapes 中的结束下标（不含）
 };
 
 // JSON 线框条目统一容器
@@ -300,6 +302,25 @@ int CabinetAxonometricPdfTest(const char* file, const char* pdfFile,
 int ExportAxonometricDrawing(const std::vector<TopoDS_Shape>& shapes,
                              const char* outFile,
                              const char* title = NULL);
+
+// 立面图通用导出：按 cabinets 中已写入的 groupID 逐组生成正视图。
+//   - 观察方向：相机位于该组总 box 正方向（FrontPlnDir）的相反一侧，
+//     视线方向为 +正方向；屏幕上方向取世界 +Z（视线平行 Z 轴时回退世界 +X）。
+//   - 投影范围：仅该组柜体自身的几何（shapeBegin/shapeEnd 区间），HLR 消隐，
+//     输出范围即该组投影包围盒；Ground / FaceInfo / 未分组柜体不参与。
+//   - 侧向柜体：每组用组总 box 沿视图左右（up × projDir）各外扩 100、并沿 +projDir
+//     （正方向的相反一侧，朝观察者）再外扩 100，收集方向与本组不同且与其相交的柜体
+//     （LT_XianTiao 与 LT_ZhuangShiJian 装饰件除外）；这些柜体只按自身 box 在视图中画
+//     虚线矩形框 + 两条对角线，不参与遮挡计算，也不影响其在本组立面图中的显示。
+//   - 多张立面按组号（A、B、C …）从左到右排成一行，1:1 实物尺寸，底边对齐，
+//     相邻立面间隔 100 模型单位；每张图正下方标注"A向立面图"等文字。
+//   - .pdf：libharu，每组一页 A4 横向，每页按本组图幅独立等比缩放居中，
+//     左上角标题、图下方组标题，左下角标注该页精确比例（如"比例 1:13.60"）；
+//     .dxf：dxflib，全部立面写入同一文件，1:1 坐标，每组一个以组号命名的图层。
+// 成功返回 0，失败返回 -1。调用前需先执行分组（CAlgorithm::GroupCabinets）。
+int ExportElevationDrawings(const std::vector<TopoDS_Shape>& shapes,
+                            const std::vector<CabinetInfo>& cabinets,
+                            const char* outFile);
 
 //测试box解决重叠的问题
 int TestBoxMoveAlgo(const char* file);

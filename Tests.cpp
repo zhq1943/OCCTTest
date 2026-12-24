@@ -5685,6 +5685,7 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                 CabinetInfo cabInfo;
                 ParseJsonCabinetInfo(cab, cabInfo);
                 const size_t shapeBegin = shapes.size();
+                cabInfo.shapeBegin = shapeBegin;
                 if (cab.contains("Children") && cab["Children"].is_array())
                 {
                     for (size_t gi = 0; gi < cab["Children"].size(); ++gi)
@@ -5700,6 +5701,7 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                     }
                 }
                 // 编号文字位置 = 本柜体全部几何的包围盒中心（柜体无几何时不可标注）
+                cabInfo.shapeEnd = shapes.size();   // 立面图按该区间取本柜体几何
                 if (shapes.size() > shapeBegin)
                 {
                     Bnd_Box cabBox;
@@ -5847,27 +5849,47 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
 }
 
 // ============================================================================
-// 轴测图 PDF 输出（libharu）
+// 图纸输出公共数据结构（PDF / DXF 共用）
 // ============================================================================
 
-// 将轴测投影得到的 2D 折线写入 PDF：
-//   A3 横向、自动等比缩放并居中、黑色细线，左上角标题，左下角统计信息。
-// 折线坐标来自 HLR 投影（视图空间 X/Y，Y 向上），与 PDF 坐标系方向一致，
-// 因此无需翻转 Y，直接线性映射即可。
-static bool WriteAxonometricPolylinesToPDF(const std::vector<ProjectedPolyline2D>& polylines,
-                                           const char* file,
-                                           const char* title)
+// 图纸中的 2D 文字标注：模型坐标（与折线同一坐标系）+ 文字高度（模型单位）+ 图层名
+struct DrawingLabel2D
 {
-    if (file == NULL || file[0] == '\0')
-    {
-        std::cout << "PDF 输出失败：文件名为空" << std::endl;
-        return false;
-    }
+    gp_Pnt2d    position;
+    std::string text;
+    double      height;
+    std::string layer;
+};
 
-    // 1. 统计投影包围盒与线段数（所有折线顶点均参与）
-    double minX = 1.0e300, minY = 1.0e300, maxX = -1.0e300, maxY = -1.0e300;
-    int segCount = 0;
-    int polyCount = 0;
+// 同一图层的一组 2D 折线：DXF 按图层输出，PDF 不区分图层
+struct DrawingPolylineGroup
+{
+    std::string layer;
+    bool        dashed = false;   // true = 虚线（PDF 虚线笔画 + DXF DASHED 线型）
+    std::vector<ProjectedPolyline2D> polylines;
+};
+
+// 一张图纸（PDF 的一页 / DXF 中合并在同一文件的一个立面）：
+// 可包含多个折线组（如组本体实线 + 侧向柜体虚线）与本页文字标注
+struct DrawingSheet
+{
+    std::vector<DrawingPolylineGroup> groups;
+    std::vector<DrawingLabel2D> labels;
+};
+
+// 统计折线 + 文字标注的 2D 范围与线段数（文字按字高在下方预留空间，
+// 避免标注被页边裁掉）；没有任何有效折线时返回 false。
+static bool ComputeDrawingBounds(const std::vector<ProjectedPolyline2D>& polylines,
+                                 const std::vector<DrawingLabel2D>& labels,
+                                 double& minX, double& minY, double& maxX, double& maxY,
+                                 int& polyCount, int& segCount)
+{
+    minX = 1.0e300;
+    minY = 1.0e300;
+    maxX = -1.0e300;
+    maxY = -1.0e300;
+    polyCount = 0;
+    segCount = 0;
     for (const auto& pl : polylines)
     {
         if (pl.points.empty())
@@ -5886,7 +5908,139 @@ static bool WriteAxonometricPolylinesToPDF(const std::vector<ProjectedPolyline2D
             ++polyCount;
         }
     }
-    if (minX > maxX || minY > maxY || polyCount == 0)
+    for (const auto& label : labels)
+    {
+        if (label.position.X() < minX) minX = label.position.X();
+        if (label.position.X() > maxX) maxX = label.position.X();
+        if (label.position.Y() < minY) minY = label.position.Y();
+        if (label.position.Y() > maxY) maxY = label.position.Y();
+        if (label.position.Y() - label.height < minY)
+            minY = label.position.Y() - label.height;
+    }
+    return (minX <= maxX && minY <= maxY && polyCount > 0);
+}
+
+// 为 PDF 文档加载中文字体（黑体/宋体等），保证中文标题与标注在任何阅读器中可显示；
+// 找不到可用中文字体时回退 Helvetica（仅 ASCII 文本），cjkOk 回传是否嵌入成功。
+static HPDF_Font LoadPdfCjkFont(HPDF_Doc pdf, bool& cjkOk)
+{
+    HPDF_UseUTFEncodings(pdf);
+    HPDF_Font font = NULL;
+    cjkOk = false;
+    char winDir[MAX_PATH] = { 0 };
+    if (GetWindowsDirectoryA(winDir, MAX_PATH) > 0)
+    {
+        const char* candidates[] = { "simhei.ttf", "simsun.ttc", "simfang.ttf", "msyh.ttc" };
+        for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && !cjkOk; ++i)
+        {
+            const std::string fontPath = std::string(winDir) + "\\Fonts\\" + candidates[i];
+            if (GetFileAttributesA(fontPath.c_str()) == INVALID_FILE_ATTRIBUTES)
+                continue;
+            const char* loadedName = HPDF_LoadTTFontFromFile(pdf, fontPath.c_str(), HPDF_TRUE);
+            if (loadedName == NULL)
+                continue;
+            font = HPDF_GetFont(pdf, loadedName, "UTF-8");
+            if (font != NULL)
+            {
+                cjkOk = true;
+                std::cout << "PDF 中文字体已嵌入: " << fontPath << std::endl;
+            }
+        }
+    }
+    if (font == NULL)
+    {
+        font = HPDF_GetFont(pdf, "Helvetica", NULL);
+        std::cout << "提示：未找到可用中文字体，PDF 文字回退为 Helvetica（仅 ASCII）" << std::endl;
+    }
+    return font;
+}
+
+// 在 PDF 页面上绘制折线（模型坐标经 scale/ox/oy 映射）；调用前需设置线宽/描边颜色，
+// 调用后由调用方统一 HPDF_Page_Stroke
+static void DrawPolylinesOnPage(HPDF_Page page,
+                                const std::vector<ProjectedPolyline2D>& polylines,
+                                double ox, double oy, double scale,
+                                int& drawnPoly, int& drawnSeg)
+{
+    drawnPoly = 0;
+    drawnSeg = 0;
+    for (const auto& pl : polylines)
+    {
+        if (pl.points.size() < 2)
+            continue;
+        bool started = false;
+        for (size_t i = 1; i < pl.points.size(); ++i)
+        {
+            const gp_Pnt2d& a = pl.points[i - 1];
+            const gp_Pnt2d& b = pl.points[i];
+            if (a.Distance(b) < 1.0e-9)
+                continue;
+            if (!started)
+            {
+                HPDF_Page_MoveTo(page, ox + a.X() * scale, oy + a.Y() * scale);
+                started = true;
+            }
+            HPDF_Page_LineTo(page, ox + b.X() * scale, oy + b.Y() * scale);
+            ++drawnSeg;
+        }
+        if (started)
+            ++drawnPoly;
+    }
+}
+
+// 在 PDF 页面上绘制文字标注：按模型坐标定位、水平居中，字号随绘图比例换算，
+// 限制在 [5, 14] pt，保证不同图幅下都可读
+static void DrawLabelsOnPage(HPDF_Page page, HPDF_Font font,
+                             const std::vector<DrawingLabel2D>& labels,
+                             double ox, double oy, double scale)
+{
+    if (font == NULL)
+        return;
+    for (const auto& label : labels)
+    {
+        if (label.text.empty())
+            continue;
+        double fontSize = label.height * scale;
+        if (fontSize < 5.0) fontSize = 5.0;
+        if (fontSize > 14.0) fontSize = 14.0;
+        HPDF_Page_SetFontAndSize(page, font, static_cast<HPDF_REAL>(fontSize));
+        const HPDF_REAL textWidth = HPDF_Page_TextWidth(page, label.text.c_str());
+        const HPDF_REAL textX = static_cast<HPDF_REAL>(ox + label.position.X() * scale)
+                              - textWidth * 0.5f;
+        const HPDF_REAL textY = static_cast<HPDF_REAL>(oy + label.position.Y() * scale);
+        HPDF_Page_BeginText(page);
+        HPDF_Page_TextOut(page, textX, textY, label.text.c_str());
+        HPDF_Page_EndText(page);
+    }
+}
+
+// ============================================================================
+// 轴测图 PDF 输出（libharu）
+// ============================================================================
+
+// 将投影得到的 2D 折线（可选文字标注）写入 PDF：
+//   A3 横向、自动等比缩放并居中、黑色细线，左上角标题，左下角统计信息。
+// 折线坐标来自 HLR 投影（视图空间 X/Y，Y 向上），与 PDF 坐标系方向一致，
+// 因此无需翻转 Y，直接线性映射即可。
+// captionZh/captionEn：统计信息中的投影说明（中文 / 无中文字体时的英文回退）。
+static bool WritePolylinesToPDF(const std::vector<ProjectedPolyline2D>& polylines,
+                                const std::vector<DrawingLabel2D>& labels,
+                                const char* file,
+                                const char* title,
+                                const char* captionZh,
+                                const char* captionEn)
+{
+    if (file == NULL || file[0] == '\0')
+    {
+        std::cout << "PDF 输出失败：文件名为空" << std::endl;
+        return false;
+    }
+
+    // 1. 统计投影包围盒与线段数（所有折线顶点均参与）
+    double minX = 0.0, minY = 0.0, maxX = 0.0, maxY = 0.0;
+    int segCount = 0;
+    int polyCount = 0;
+    if (!ComputeDrawingBounds(polylines, labels, minX, minY, maxX, maxY, polyCount, segCount))
     {
         std::cout << "PDF 输出失败：投影结果为空" << std::endl;
         return false;
@@ -5927,64 +6081,15 @@ static bool WriteAxonometricPolylinesToPDF(const std::vector<ProjectedPolyline2D
 
         int drawnPoly = 0;
         int drawnSeg = 0;
-        for (const auto& pl : polylines)
-        {
-            if (pl.points.size() < 2)
-                continue;
-            bool started = false;
-            for (size_t i = 1; i < pl.points.size(); ++i)
-            {
-                const gp_Pnt2d& a = pl.points[i - 1];
-                const gp_Pnt2d& b = pl.points[i];
-                if (a.Distance(b) < 1.0e-9)
-                    continue;
-                if (!started)
-                {
-                    HPDF_Page_MoveTo(page, ox + a.X() * scale, oy + a.Y() * scale);
-                    started = true;
-                }
-                HPDF_Page_LineTo(page, ox + b.X() * scale, oy + b.Y() * scale);
-                ++drawnSeg;
-            }
-            if (started)
-                ++drawnPoly;
-        }
+        DrawPolylinesOnPage(page, polylines, ox, oy, scale, drawnPoly, drawnSeg);
         HPDF_Page_Stroke(page);
 
         // 4. 标题与统计信息（中文输出）：
         //    中文需要 Unicode 编码 + 含中文字形的 TrueType 字体，这里嵌入系统黑体(SimHei)，
         //    保证 PDF 在任意阅读器中显示中文，不依赖阅读器本地字体；
         //    找不到中文字体时回退 Helvetica（仅 ASCII 文本）。
-        HPDF_UseUTFEncodings(pdf);
-        HPDF_Font font = NULL;
         bool cjkOk = false;
-        {
-            char winDir[MAX_PATH] = { 0 };
-            if (GetWindowsDirectoryA(winDir, MAX_PATH) > 0)
-            {
-                const char* candidates[] = { "simhei.ttf", "simsun.ttc", "simfang.ttf", "msyh.ttc" };
-                for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && !cjkOk; ++i)
-                {
-                    const std::string fontPath = std::string(winDir) + "\\Fonts\\" + candidates[i];
-                    if (GetFileAttributesA(fontPath.c_str()) == INVALID_FILE_ATTRIBUTES)
-                        continue;
-                    const char* loadedName = HPDF_LoadTTFontFromFile(pdf, fontPath.c_str(), HPDF_TRUE);
-                    if (loadedName == NULL)
-                        continue;
-                    font = HPDF_GetFont(pdf, loadedName, "UTF-8");
-                    if (font != NULL)
-                    {
-                        cjkOk = true;
-                        std::cout << "PDF 中文字体已嵌入: " << fontPath << std::endl;
-                    }
-                }
-            }
-        }
-        if (font == NULL)
-        {
-            font = HPDF_GetFont(pdf, "Helvetica", NULL);
-            std::cout << "提示：未找到可用中文字体，PDF 文字回退为 Helvetica（仅 ASCII）" << std::endl;
-        }
+        HPDF_Font font = LoadPdfCjkFont(pdf, cjkOk);
 
         if (font != NULL)
         {
@@ -6001,20 +6106,27 @@ static bool WriteAxonometricPolylinesToPDF(const std::vector<ProjectedPolyline2D
             char info[192];
             if (cjkOk)
             {
+                // 绘图比例按纸面实测口径：模型单位（mm）-> 页面 pt 后乘以 pt->mm 系数
+                const double paperRatio = (25.4 / 72.0) * scale;
                 snprintf(info, sizeof(info),
-                         u8"等轴测投影（已消隐）：折线 %d 条，线段 %d 条，绘图比例 1:%.2f",
-                         drawnPoly, drawnSeg, 1.0 / scale);
+                         u8"%s：折线 %d 条，线段 %d 条，绘图比例 1:%.2f",
+                         (captionZh != NULL) ? captionZh : u8"投影（已消隐）",
+                         drawnPoly, drawnSeg, 1.0 / paperRatio);
             }
             else
             {
                 snprintf(info, sizeof(info),
-                         "Isometric projection, hidden lines removed. Polylines: %d, segments: %d",
+                         "%s. Polylines: %d, segments: %d",
+                         (captionEn != NULL) ? captionEn : "Projection, hidden lines removed",
                          drawnPoly, drawnSeg);
             }
             HPDF_Page_SetFontAndSize(page, font, 8.0);
             HPDF_Page_BeginText(page);
             HPDF_Page_TextOut(page, margin, margin - 14.0, info);
             HPDF_Page_EndText(page);
+
+            // 5. 图纸文字标注（如"A向立面图"）：按模型坐标定位并随绘图比例缩放
+            DrawLabelsOnPage(page, font, labels, ox, oy, scale);
         }
 
         ok = true;
@@ -6044,6 +6156,173 @@ static bool WriteAxonometricPolylinesToPDF(const std::vector<ProjectedPolyline2D
 
     HPDF_Free(pdf);
     return ok;
+}
+
+// 立面图 PDF：每组一页（A4 横向），每页按本页全部图形独立等比缩放并居中；
+// 左上角标题，图下方组标题，左下角标注该页自适应后的精确比例（如"比例 1:13.60"）。
+// 比例按 A4 实际纸张尺寸换算：模型单位（mm）-> pt 后乘以纸面 pt->mm 系数。
+// 每页可含多个折线组（组本体实线 + 侧向柜体虚线），虚线按 dash 标记绘制。
+static bool WriteElevationPagesToPDF(const std::vector<DrawingSheet>& sheets,
+                                     const char* file,
+                                     const char* title)
+{
+    if (file == NULL || file[0] == '\0')
+    {
+        std::cout << "PDF 输出失败：文件名为空" << std::endl;
+        return false;
+    }
+    if (sheets.empty())
+    {
+        std::cout << "PDF 输出失败：没有可输出的立面图" << std::endl;
+        return false;
+    }
+
+    HPDF_Doc pdf = HPDF_New(NULL, NULL);
+    if (pdf == NULL)
+    {
+        std::cout << "PDF 输出失败：HPDF_New 创建文档失败" << std::endl;
+        return false;
+    }
+
+    bool cjkOk = false;
+    HPDF_Font font = LoadPdfCjkFont(pdf, cjkOk);
+
+    // 虚线笔画参数（pt）：4pt 实、3pt 空
+    static const HPDF_REAL kDashPattern[2] = { 4.0f, 3.0f };
+
+    int pageCount = 0;
+    bool ok = true;
+    for (size_t si = 0; si < sheets.size() && ok; ++si)
+    {
+        const DrawingSheet& sheet = sheets[si];
+        if (sheet.groups.empty())
+            continue;
+
+        // 本页范围 = 全部折线组 + 文字标注的并集
+        std::vector<ProjectedPolyline2D> pageLines;
+        for (size_t gi = 0; gi < sheet.groups.size(); ++gi)
+        {
+            pageLines.insert(pageLines.end(), sheet.groups[gi].polylines.begin(),
+                             sheet.groups[gi].polylines.end());
+        }
+
+        double minX = 0.0, minY = 0.0, maxX = 0.0, maxY = 0.0;
+        int polyCount = 0;
+        int segCount = 0;
+        if (!ComputeDrawingBounds(pageLines, sheet.labels,
+                                  minX, minY, maxX, maxY, polyCount, segCount))
+        {
+            std::cout << "提示：第 " << (si + 1) << " 张立面图没有可输出的折线，跳过该页"
+                      << std::endl;
+            continue;
+        }
+
+        HPDF_Page page = HPDF_AddPage(pdf);
+        if (page == NULL)
+        {
+            std::cout << "PDF 输出失败：HPDF_AddPage 创建页面失败" << std::endl;
+            ok = false;
+            break;
+        }
+        HPDF_Page_SetSize(page, HPDF_PAGE_SIZE_A4, HPDF_PAGE_LANDSCAPE);
+
+        const double pageW = HPDF_Page_GetWidth(page);
+        const double pageH = HPDF_Page_GetHeight(page);
+        const double margin = 25.0;     // 页边距（pt）
+        const double titleH = 20.0;     // 顶部标题预留高度（pt）
+        const double usableW = pageW - 2.0 * margin;
+        const double usableH = pageH - 2.0 * margin - titleH;
+
+        const double modelW = maxX - minX;
+        const double modelH = maxY - minY;
+        const double scale = std::min(usableW / std::max(modelW, 1.0e-9),
+                                      usableH / std::max(modelH, 1.0e-9));
+        const double ox = margin + (usableW - modelW * scale) * 0.5 - minX * scale;
+        const double oy = margin + (usableH - modelH * scale) * 0.5 - minY * scale;
+
+        // 折线：组本体实线、侧向柜体虚线（黑色 0.3pt 细线，逐组构建路径后统一描边）
+        HPDF_Page_SetLineWidth(page, 0.3);
+        HPDF_Page_SetRGBStroke(page, 0.0, 0.0, 0.0);
+        int drawnPoly = 0;
+        int drawnSeg = 0;
+        for (size_t gi = 0; gi < sheet.groups.size(); ++gi)
+        {
+            if (sheet.groups[gi].dashed)
+                HPDF_Page_SetDash(page, kDashPattern, 2, 0);
+            else
+                HPDF_Page_SetDash(page, NULL, 0, 0);
+            int poly = 0;
+            int seg = 0;
+            DrawPolylinesOnPage(page, sheet.groups[gi].polylines, ox, oy, scale, poly, seg);
+            HPDF_Page_Stroke(page);
+            drawnPoly += poly;
+            drawnSeg += seg;
+        }
+        HPDF_Page_SetDash(page, NULL, 0, 0);   // 恢复实线，避免影响后续文字/页面
+
+        if (font != NULL)
+        {
+            // 左上角标题
+            HPDF_Page_SetRGBFill(page, 0.0, 0.0, 0.0);
+            HPDF_Page_SetFontAndSize(page, font, 12.0);
+            HPDF_Page_BeginText(page);
+            HPDF_Page_TextOut(page, margin, pageH - margin - 4.0,
+                              (title != NULL) ? title : u8"立面图（正投影，已消隐）");
+            HPDF_Page_EndText(page);
+
+            // 图下方组标题（"A向立面图"等）
+            DrawLabelsOnPage(page, font, sheet.labels, ox, oy, scale);
+
+            // 左下角：本页精确比例（模型 mm -> 纸面 mm，1pt = 25.4/72 mm）
+            const double paperRatio = (25.4 / 72.0) * scale;
+            char info[96];
+            if (cjkOk)
+                snprintf(info, sizeof(info), u8"比例 1:%.2f", 1.0 / paperRatio);
+            else
+                snprintf(info, sizeof(info), "Scale 1:%.2f", 1.0 / paperRatio);
+            HPDF_Page_SetFontAndSize(page, font, 9.0);
+            HPDF_Page_BeginText(page);
+            HPDF_Page_TextOut(page, margin, margin - 14.0, info);
+            HPDF_Page_EndText(page);
+        }
+
+        ++pageCount;
+        std::cout << "立面图 PDF 第 " << pageCount << " 页："
+                  << "折线=" << drawnPoly << " 线段=" << drawnSeg
+                  << " 图幅 " << modelW << " x " << modelH
+                  << " 比例 1:" << (1.0 / ((25.4 / 72.0) * scale)) << std::endl;
+    }
+
+    if (ok && pageCount > 0)
+    {
+        if (HPDF_SaveToFile(pdf, file) != HPDF_OK)
+        {
+            std::cout << "PDF 输出失败：HPDF_SaveToFile 写入失败: " << file << std::endl;
+            ok = false;
+        }
+        else
+        {
+            std::cout << "PDF 已保存: " << file << "（共 " << pageCount
+                      << " 页，A4 横向，每页独立缩放）" << std::endl;
+        }
+    }
+    else if (pageCount == 0)
+    {
+        ok = false;
+    }
+
+    HPDF_Free(pdf);
+    return ok;
+}
+
+// 轴测图 PDF 输出：不带文字标注，投影说明固定为"等轴测投影（已消隐）"（沿用原输出）
+static bool WriteAxonometricPolylinesToPDF(const std::vector<ProjectedPolyline2D>& polylines,
+                                           const char* file,
+                                           const char* title)
+{
+    return WritePolylinesToPDF(polylines, std::vector<DrawingLabel2D>(), file, title,
+                               u8"等轴测投影（已消隐）",
+                               "Isometric projection, hidden lines removed");
 }
 
 // test6.txt 轴测图 PDF 测试：读取 Cabinet 多层 JSON -> 建模 -> HLR 消隐轴测投影 ->
@@ -6099,19 +6378,53 @@ int CabinetAxonometricPdfTest(const char* file, const char* pdfFile,
 }
 
 // ============================================================================
-// 轴测图 DXF 输出（dxflib）
+// 图纸 DXF 输出（dxflib）
 // ============================================================================
 
-// 将轴测投影折线写入 DXF（AC1015）：每条折线一个 POLYLINE，坐标直接使用视图
-// 空间 X/Y（与 PDF 共用同一 HLR 投影结果），不做长度过滤，保证大尺寸柜体
-// 的长边不会被误删；仅跳过点数不足的退化折线。
-static bool WriteAxonometricPolylinesToDXF(const std::vector<ProjectedPolyline2D>& polylines,
-                                           const char* file)
+// 标注文字在内部统一按 UTF-8 保存（PDF 直接使用），写 DXF 前转为系统代码页（GBK），
+// 与 DXF 文件默认的 ANSI 编码一致
+static std::string Utf8ToAnsi(const std::string& text)
+{
+    if (text.empty())
+        return text;
+    wchar_t wbuf[512] = {};
+    const int wn = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, wbuf, 511);
+    if (wn <= 0)
+        return text;
+    char abuf[1024] = {};
+    const int an = WideCharToMultiByte(CP_ACP, 0, wbuf, -1, abuf, (int)sizeof(abuf), NULL, NULL);
+    if (an <= 0)
+        return text;
+    return std::string(abuf);
+}
+
+// 将 2D 折线与文字标注写入 DXF（AC1015）：
+//   - 折线按 DrawingPolylineGroup 分组，各自写在以 layer 命名的图层上；
+//   - 文字标注用 TEXT，使用内嵌中文字体的 "CN" 文字样式（无标注时不创建该样式）；
+//   - 坐标直接使用视图空间 X/Y（与 PDF 共用同一投影结果），不做长度过滤，
+//     保证大尺寸柜体的长边不会被误删；仅跳过点数不足的退化折线。
+static bool WritePolylinesToDXF(const std::vector<DrawingPolylineGroup>& groups,
+                                const std::vector<DrawingLabel2D>& labels,
+                                const char* file)
 {
     if (file == NULL || file[0] == '\0')
     {
         std::cout << "DXF 输出失败：文件名为空" << std::endl;
         return false;
+    }
+
+    // 图层表：0 层固定存在，其余按出现顺序去重收集
+    std::vector<std::string> layerNames;
+    layerNames.push_back("0");
+    for (const auto& group : groups)
+    {
+        if (std::find(layerNames.begin(), layerNames.end(), group.layer) == layerNames.end())
+            layerNames.push_back(group.layer);
+    }
+    for (const auto& label : labels)
+    {
+        if (std::find(layerNames.begin(), layerNames.end(), label.layer) == layerNames.end())
+            layerNames.push_back(label.layer);
     }
 
     DL_Dxf dxf;
@@ -6128,17 +6441,42 @@ static bool WriteAxonometricPolylinesToDXF(const std::vector<ProjectedPolyline2D
     dw->sectionTables();
     dxf.writeVPort(*dw);
 
-    dw->tableLinetypes(1);
+    // 线型表：存在虚线组时追加 DASHED（侧向柜体使用）
+    bool needDashed = false;
+    for (const auto& group : groups)
+    {
+        if (group.dashed)
+        {
+            needDashed = true;
+            break;
+        }
+    }
+    dw->tableLinetypes(needDashed ? 2 : 1);
     dxf.writeLinetype(*dw, DL_LinetypeData("CONTINUOUS", "Continuous", 0, 0, 0.0));
+    if (needDashed)
+    {
+        // 图面单位下的虚线间隔（CAD 中可再用 LTSCALE 整体调整）
+        static double dashedPattern[2] = { 15.0, -10.0 };
+        dxf.writeLinetype(*dw, DL_LinetypeData("DASHED", "Dashed __ __ __", 0, 2, 25.0,
+                                              dashedPattern));
+    }
     dw->tableEnd();
 
-    dw->tableLayers(1);
-    dxf.writeLayer(*dw, DL_LayerData("0", 0),
-                   DL_Attributes(std::string(""), DL_Codes::white, 100, "CONTINUOUS", 1.0));
+    dw->tableLayers((int)layerNames.size());
+    for (size_t i = 0; i < layerNames.size(); ++i)
+    {
+        dxf.writeLayer(*dw, DL_LayerData(layerNames[i].c_str(), 0),
+                       DL_Attributes(std::string(""), DL_Codes::white, 100, "CONTINUOUS", 1.0));
+    }
     dw->tableEnd();
 
-    dw->tableStyle(1);
+    // 文字样式：有标注时额外提供内嵌中文字体的 "CN" 样式（宋体），
+    // 避免中文在只映射 txt.shx 的 CAD 中显示为问号
+    const bool needTextStyle = !labels.empty();
+    dw->tableStyle(needTextStyle ? 2 : 1);
     dxf.writeStyle(*dw, DL_StyleData("standard", 0, 2.5, 1.0, 0.0, 0, 2.5, "txt", ""));
+    if (needTextStyle)
+        dxf.writeStyle(*dw, DL_StyleData("CN", 0, 2.5, 1.0, 0.0, 0, 2.5, "simsun.ttf", ""));
     dw->tableEnd();
 
     dxf.writeView(*dw);
@@ -6163,27 +6501,43 @@ static bool WriteAxonometricPolylinesToDXF(const std::vector<ProjectedPolyline2D
     dxf.writeEndBlock(*dw, "*Paper_Space0");
     dw->sectionEnd();
 
-    // 实体段：逐条写入可见边折线
+    // 实体段：逐条写入可见边折线，再写文字标注
     dw->sectionEntities();
     int polylineCount = 0;
     int skippedCount = 0;
-    for (const auto& curve : polylines)
+    for (const auto& group : groups)
     {
-        if (curve.points.size() < 2)
+        for (const auto& curve : group.polylines)
         {
-            skippedCount++;
-            continue;
-        }
+            if (curve.points.size() < 2)
+            {
+                skippedCount++;
+                continue;
+            }
 
-        dxf.writePolyline(*dw,
-                          DL_PolylineData((int)curve.points.size(), 0, 0, 0),
-                          DL_Attributes("0", DL_Codes::white, -1, "BYLAYER", 1.0));
-        for (const auto& pt : curve.points)
-        {
-            dxf.writeVertex(*dw, DL_VertexData(pt.X(), pt.Y(), 0.0));
+            dxf.writePolyline(*dw,
+                              DL_PolylineData((int)curve.points.size(), 0, 0, 0),
+                              DL_Attributes(group.layer, DL_Codes::white, -1,
+                                            group.dashed ? "DASHED" : "BYLAYER", 1.0));
+            for (const auto& pt : curve.points)
+            {
+                dxf.writeVertex(*dw, DL_VertexData(pt.X(), pt.Y(), 0.0));
+            }
+            dxf.writePolylineEnd(*dw);
+            polylineCount++;
         }
-        dxf.writePolylineEnd(*dw);
-        polylineCount++;
+    }
+    for (const auto& label : labels)
+    {
+        if (label.text.empty())
+            continue;
+        // 水平居中（hJustification=1）：对齐点与插入点取同一位置
+        dxf.writeText(*dw,
+                      DL_TextData(label.position.X(), label.position.Y(), 0.0,
+                                  label.position.X(), label.position.Y(), 0.0,
+                                  label.height, 1.0, 0, 1, 0,
+                                  Utf8ToAnsi(label.text), "CN", 0.0),
+                      DL_Attributes(label.layer, DL_Codes::white, -1, "BYLAYER", 1.0));
     }
     dw->sectionEnd();
 
@@ -6194,9 +6548,23 @@ static bool WriteAxonometricPolylinesToDXF(const std::vector<ProjectedPolyline2D
     dw->close();
     delete dw;
 
-    std::cout << "已写入 " << polylineCount << " 条 POLYLINE 到 DXF 文件: " << file
-              << "（跳过退化折线 " << skippedCount << " 条）" << std::endl;
+    std::cout << "已写入 " << polylineCount << " 条 POLYLINE、"
+              << labels.size() << " 条 TEXT 到 DXF 文件: " << file
+              << "（跳过退化折线 " << skippedCount << " 条，图层 " << layerNames.size() << " 个）"
+              << std::endl;
     return true;
+}
+
+// 轴测图 DXF 输出：全部折线写 0 层，无文字标注（沿用原输出）
+static bool WriteAxonometricPolylinesToDXF(const std::vector<ProjectedPolyline2D>& polylines,
+                                           const char* file)
+{
+    DrawingPolylineGroup group;
+    group.layer = "0";
+    group.polylines = polylines;
+    std::vector<DrawingPolylineGroup> groups;
+    groups.push_back(group);
+    return WritePolylinesToDXF(groups, std::vector<DrawingLabel2D>(), file);
 }
 
 // ----------------------------------------------------------------------------
@@ -6247,6 +6615,302 @@ int ExportAxonometricDrawing(const std::vector<TopoDS_Shape>& shapes,
 
     return WriteAxonometricPolylinesToPDF(polylines, outFile,
                                           (title != NULL) ? title : u8"轴测图（等轴测，已消隐）")
+               ? 0 : -1;
+}
+
+// ----------------------------------------------------------------------------
+// 立面图通用导出：按组生成正视图并合并到同一文件。
+// 2D 布局（DXF 使用，PDF 分页时也沿用同一套坐标）：1:1 实物尺寸、底边对齐同一基线
+// （y=0）、相邻立面间隔 kGapBetweenViews，每张图正下方标注"X向立面图"；
+// PDF 每组单独一页 A4 横向，按本页图幅重新等比缩放并居中。
+int ExportElevationDrawings(const std::vector<TopoDS_Shape>& shapes,
+                            const std::vector<CabinetInfo>& cabinets,
+                            const char* outFile)
+{
+    if (outFile == NULL || outFile[0] == '\0')
+    {
+        std::cout << "立面图导出失败：输出路径为空" << std::endl;
+        return -1;
+    }
+    if (shapes.empty() || cabinets.empty())
+    {
+        std::cout << "立面图导出失败：没有柜体模型，请先导入 txt/json 文件" << std::endl;
+        return -1;
+    }
+
+    // 输出类型：取文件扩展名（不区分大小写）
+    std::string path(outFile);
+    std::string ext;
+    const size_t dot = path.find_last_of('.');
+    if (dot != std::string::npos)
+    {
+        ext = path.substr(dot);
+        for (size_t i = 0; i < ext.size(); ++i)
+            ext[i] = (char)std::tolower((unsigned char)ext[i]);
+    }
+    if (ext != ".pdf" && ext != ".dxf")
+    {
+        std::cout << "立面图导出失败：仅支持 .pdf / .dxf，当前文件: " << path << std::endl;
+        return -1;
+    }
+
+    // 组号范围（分组编号从 1 开始连续，对应 A、B、C …）
+    int maxGroup = 0;
+    for (size_t i = 0; i < cabinets.size(); ++i)
+    {
+        if (cabinets[i].groupID > maxGroup)
+            maxGroup = cabinets[i].groupID;
+    }
+    if (maxGroup <= 0)
+    {
+        std::cout << "立面图导出失败：柜体尚未分组（groupID 全为 0）" << std::endl;
+        return -1;
+    }
+
+    const double kGapBetweenViews = 100.0;   // 相邻立面图间隙（模型单位，1:1 排布）
+    const char* doorTag = "LT_ZhuangSJ_CeJiaMen";
+    const char* skipTag = "LT_XianTiao";
+
+    // 各立面图的排布结果：组号 / 图中位置 / 图幅最大尺寸（用于统一文字高度）
+    struct ViewLabelSlot
+    {
+        std::string code;
+        double centerX;
+        double maxDim;
+    };
+
+    std::vector<DrawingSheet> sheets;
+    std::vector<ViewLabelSlot> slots;
+    double cursorX = 0.0;   // 下一个立面图放置位置（各组底边统一 y=0）
+
+    for (int groupID = 1; groupID <= maxGroup; ++groupID)
+    {
+        const std::string code = GroupCode(groupID);
+
+        // 1. 收集组内柜体几何与组的正方向（FrontPlnDir）
+        std::vector<TopoDS_Shape> memberShapes;
+        bool hasDir = false;
+        bool hasFallbackDir = false;
+        gp_Dir frontDir(0.0, 0.0, 1.0);
+        gp_Dir fallbackDir(0.0, 0.0, 1.0);
+        for (size_t ci = 0; ci < cabinets.size(); ++ci)
+        {
+            const CabinetInfo& cab = cabinets[ci];
+            if (cab.groupID != groupID)
+                continue;
+            const size_t end = std::min(cab.shapeEnd, shapes.size());
+            for (size_t si = cab.shapeBegin; si < end; ++si)
+            {
+                if (!shapes[si].IsNull())
+                    memberShapes.push_back(shapes[si]);
+            }
+            if (!cab.hasFrontDir)
+                continue;
+            if (!hasFallbackDir)
+            {
+                fallbackDir = cab.frontDir;
+                hasFallbackDir = true;
+            }
+            // 与分组规则一致：侧夹门、线条不参与组的正方向判定
+            const bool isDoor = cab.label.find(doorTag) != std::string::npos;
+            const bool isSkip = cab.label.find(skipTag) != std::string::npos;
+            if (!hasDir && !isDoor && !isSkip)
+            {
+                frontDir = cab.frontDir;
+                hasDir = true;
+            }
+        }
+        if (!hasDir && hasFallbackDir)
+        {
+            frontDir = fallbackDir;
+            hasDir = true;
+        }
+        if (memberShapes.empty())
+        {
+            std::cout << "提示：组 " << code << " 没有可投影的几何，跳过" << std::endl;
+            continue;
+        }
+        if (!hasDir)
+        {
+            std::cout << "提示：组 " << code << " 缺少 FrontPlnDir，无法确定观察方向，跳过" << std::endl;
+            continue;
+        }
+
+        // 2. 正视图：实测 HLR 投影器坐标系的 Z 轴指向观察者（大 z 遮挡小 z），
+        //    因此 projDir 即"视线反向"。相机取在组总 box 的相反一侧（-正方向），
+        //    对应 projDir = -正方向，视线方向为 +正方向；
+        //    此时视图 X 轴（viewUp × projDir）仍是该视线下的屏幕右手方向，无需镜像。
+        const gp_Dir projDir(-frontDir.X(), -frontDir.Y(), -frontDir.Z());
+        // 屏幕上方向取世界 +Z；视线平行 Z 轴时回退世界 +X
+        const gp_Dir viewUp = (fabs(projDir.Z()) > 0.999999)
+                            ? gp_Dir(1.0, 0.0, 0.0)
+                            : gp_Dir(0.0, 0.0, 1.0);
+
+        std::vector<ProjectedPolyline2D> viewLines;
+        if (!ProjectBoxSetTo2DCurves(memberShapes, projDir, viewUp, viewLines) ||
+            viewLines.empty())
+        {
+            std::cout << "提示：组 " << code << " 的 HLR 投影没有可见边，跳过" << std::endl;
+            continue;
+        }
+
+        // 3. 侧向柜体（其他方向、与本组外扩总 box 相交）：画虚线框 + 对角线，
+        //    不参与上面的 HLR 遮挡计算（仅作参照）
+        std::vector<SideCabinetBox2D> sideBoxes;
+        CAlgorithm::CollectSideCabinets(cabinets, groupID, projDir, viewUp, sideBoxes);
+
+        std::vector<ProjectedPolyline2D> sideLines;
+        for (size_t si = 0; si < sideBoxes.size(); ++si)
+        {
+            const SideCabinetBox2D& sb = sideBoxes[si];
+            // 矩形框（闭合）+ 两条对角线
+            ProjectedPolyline2D rect;
+            rect.points.push_back(gp_Pnt2d(sb.minX, sb.minY));
+            rect.points.push_back(gp_Pnt2d(sb.maxX, sb.minY));
+            rect.points.push_back(gp_Pnt2d(sb.maxX, sb.maxY));
+            rect.points.push_back(gp_Pnt2d(sb.minX, sb.maxY));
+            rect.points.push_back(gp_Pnt2d(sb.minX, sb.minY));
+            sideLines.push_back(rect);
+
+            ProjectedPolyline2D diagA;
+            diagA.points.push_back(gp_Pnt2d(sb.minX, sb.minY));
+            diagA.points.push_back(gp_Pnt2d(sb.maxX, sb.maxY));
+            sideLines.push_back(diagA);
+
+            ProjectedPolyline2D diagB;
+            diagB.points.push_back(gp_Pnt2d(sb.minX, sb.maxY));
+            diagB.points.push_back(gp_Pnt2d(sb.maxX, sb.minY));
+            sideLines.push_back(diagB);
+        }
+
+        // 4. 投影包围盒（组几何 + 侧向虚线框的并集）-> 底边平移到基线 y=0，
+        //    水平依次排开
+        double minX = 1.0e300, minY = 1.0e300, maxX = -1.0e300, maxY = -1.0e300;
+        for (size_t i = 0; i < viewLines.size(); ++i)
+        {
+            for (size_t k = 0; k < viewLines[i].points.size(); ++k)
+            {
+                const gp_Pnt2d& p = viewLines[i].points[k];
+                if (p.X() < minX) minX = p.X();
+                if (p.X() > maxX) maxX = p.X();
+                if (p.Y() < minY) minY = p.Y();
+                if (p.Y() > maxY) maxY = p.Y();
+            }
+        }
+        for (size_t i = 0; i < sideLines.size(); ++i)
+        {
+            for (size_t k = 0; k < sideLines[i].points.size(); ++k)
+            {
+                const gp_Pnt2d& p = sideLines[i].points[k];
+                if (p.X() < minX) minX = p.X();
+                if (p.X() > maxX) maxX = p.X();
+                if (p.Y() < minY) minY = p.Y();
+                if (p.Y() > maxY) maxY = p.Y();
+            }
+        }
+        if (minX > maxX || minY > maxY)
+        {
+            std::cout << "提示：组 " << code << " 的投影结果为空，跳过" << std::endl;
+            continue;
+        }
+
+        const double viewW = maxX - minX;
+        const double viewH = maxY - minY;
+        const double dx = cursorX - minX;
+        const double dy = -minY;
+        for (size_t i = 0; i < viewLines.size(); ++i)
+        {
+            for (size_t k = 0; k < viewLines[i].points.size(); ++k)
+            {
+                gp_Pnt2d& p = viewLines[i].points[k];
+                p.SetX(p.X() + dx);
+                p.SetY(p.Y() + dy);
+            }
+        }
+        for (size_t i = 0; i < sideLines.size(); ++i)
+        {
+            for (size_t k = 0; k < sideLines[i].points.size(); ++k)
+            {
+                gp_Pnt2d& p = sideLines[i].points[k];
+                p.SetX(p.X() + dx);
+                p.SetY(p.Y() + dy);
+            }
+        }
+
+        // 5. 本页图纸：组本体（实线，组图层）+ 侧向柜体（虚线，组图层-SIDE）
+        DrawingSheet sheet;
+        DrawingPolylineGroup polyGroup;
+        polyGroup.layer = code;
+        polyGroup.dashed = false;
+        polyGroup.polylines = viewLines;
+        sheet.groups.push_back(polyGroup);
+        if (!sideLines.empty())
+        {
+            DrawingPolylineGroup sideGroup;
+            sideGroup.layer = code + "-SIDE";
+            sideGroup.dashed = true;
+            sideGroup.polylines = sideLines;
+            sheet.groups.push_back(sideGroup);
+        }
+        sheets.push_back(sheet);
+
+        ViewLabelSlot slot;
+        slot.code = code;
+        slot.centerX = cursorX + viewW * 0.5;
+        slot.maxDim = std::max(viewW, viewH);
+        slots.push_back(slot);
+
+        std::cout << "立面图组 " << code << "：柜体几何=" << memberShapes.size()
+                  << " 折线=" << viewLines.size()
+                  << " 侧向柜体=" << sideBoxes.size()
+                  << " 图幅 " << viewW << " x " << viewH
+                  << " 放置于 x=" << cursorX << std::endl;
+
+        cursorX += viewW + kGapBetweenViews;
+    }
+
+    if (sheets.empty())
+    {
+        std::cout << "立面图导出失败：没有任何分组生成了立面图" << std::endl;
+        return -1;
+    }
+
+    // 统一字高：按全图最大图幅取 1.5%，限制在 [30, 200] 模型单位
+    double textH = 0.0;
+    for (size_t i = 0; i < slots.size(); ++i)
+        textH = std::max(textH, slots[i].maxDim);
+    textH *= 0.015;
+    if (textH < 30.0) textH = 30.0;
+    if (textH > 200.0) textH = 200.0;
+
+    for (size_t i = 0; i < slots.size(); ++i)
+    {
+        DrawingLabel2D label;
+        label.position = gp_Pnt2d(slots[i].centerX, -textH * 1.5);
+        label.text = slots[i].code + u8"向立面图";
+        label.height = textH;
+        label.layer = slots[i].code;
+        sheets[i].labels.push_back(label);
+    }
+
+    std::cout << "立面图导出：组数=" << sheets.size()
+              << "，图纸总宽=" << (cursorX - kGapBetweenViews) << std::endl;
+
+    if (ext == ".dxf")
+    {
+        // DXF：全部立面合并到一个文件（1:1 坐标，按组分层）
+        std::vector<DrawingPolylineGroup> dxfGroups;
+        std::vector<DrawingLabel2D> dxfLabels;
+        for (size_t i = 0; i < sheets.size(); ++i)
+        {
+            dxfGroups.insert(dxfGroups.end(), sheets[i].groups.begin(), sheets[i].groups.end());
+            dxfLabels.insert(dxfLabels.end(), sheets[i].labels.begin(), sheets[i].labels.end());
+        }
+        return WritePolylinesToDXF(dxfGroups, dxfLabels, outFile) ? 0 : -1;
+    }
+
+    // PDF：每组一页（A4 横向，各自自适应缩放，左下角标注本页比例）
+    return WriteElevationPagesToPDF(sheets, outFile, u8"立面图（正投影，已消隐）")
                ? 0 : -1;
 }
 

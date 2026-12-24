@@ -1,6 +1,7 @@
 #pragma once
 #include "Tests.h"
 #include <gp_Vec3f.hxx>
+#include <gp_Vec.hxx>
 #include <algorithm>
 #include <string>
 #include <utility>
@@ -33,6 +34,16 @@ struct TxtBoxInfo
 		return mMax.y() - mMin.y();
 	}
 };
+// 侧向柜体在组视图坐标系下的投影矩形（X 为屏幕左右，Y 为屏幕上下，单位同模型）
+struct SideCabinetBox2D
+{
+	size_t cabinetIndex;   // 柜体在 cabinets 中的下标
+	double minX;
+	double minY;
+	double maxX;
+	double maxY;
+};
+
 class CAlgorithm {
 public:
 	CAlgorithm() {};
@@ -42,7 +53,44 @@ public:
 	static void MoveBoxNoCrossed(std::vector<TxtBoxInfo>& vecAllBoxes);
 	// Cabinets 分组：按前置平面对柜体分组，组号写回 CabinetInfo::groupID（0=不参与分组）
 	static void GroupCabinets(std::vector<CabinetInfo>& vecCabinets);
+	// 侧向柜体收集：用"组总 box 沿组视图左右方向各外扩 100、并沿 +projDir（正方向
+	// 的相反一侧）外扩 100"的新 box，
+	// 找出方向与本组不同、且包围盒与该 box 相交的柜体（LT_XianTiao 与
+	// LT_ZhuangShiJian 装饰件忽略）。
+	// 判定在组视图坐标系（三轴区间重叠）内完成：视图 Z = projDir（HLR 投影方向，
+	// 指向观察者），视图 X = viewUp × projDir（屏幕左右），视图 Y = viewUp（屏幕上下）。
+	// outBoxes 回传各侧向柜体在视图坐标下的投影矩形；本组柜体不会被收集。
+	static void CollectSideCabinets(const std::vector<CabinetInfo>& vecCabinets,
+	                                int groupID,
+	                                const gp_Dir& projDir,
+	                                const gp_Dir& viewUp,
+	                                std::vector<SideCabinetBox2D>& outBoxes);
 };
+
+// 把一个柜体的世界包围盒转换到组视图坐标系，求三轴区间（min/max 各 3 个分量）
+inline void CabinetBoxInView(const CabinetInfo& info,
+                             const gp_Dir& viewX,
+                             const gp_Dir& viewUp,
+                             const gp_Dir& projDir,
+                             double mn[3], double mx[3])
+{
+	mn[0] = mn[1] = mn[2] = 1.0e300;
+	mx[0] = mx[1] = mx[2] = -1.0e300;
+	for (int c = 0; c < 8; ++c)
+	{
+		const gp_Pnt p((c & 1) ? info.boxMax.X() : info.boxMin.X(),
+		               (c & 2) ? info.boxMax.Y() : info.boxMin.Y(),
+		               (c & 4) ? info.boxMax.Z() : info.boxMin.Z());
+		const double v[3] = { p.XYZ().Dot(viewX.XYZ()),
+		                      p.XYZ().Dot(viewUp.XYZ()),
+		                      p.XYZ().Dot(projDir.XYZ()) };
+		for (int k = 0; k < 3; ++k)
+		{
+			if (v[k] < mn[k]) mn[k] = v[k];
+			if (v[k] > mx[k]) mx[k] = v[k];
+		}
+	}
+}
 
 // 组号 -> 显示编号：1->A、2->B … 26->Z、27->AA（超过 26 组时按字母进位）
 inline std::string GroupCode(int groupID)
@@ -239,5 +287,104 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets) {
 		if (matched == 0)
 			matched = nextGroupID++;
 		vecCabinets[doorIdx].groupID = matched;
+	}
+}
+
+// 侧向柜体收集（详见类内声明）。判定流程：
+//   1) 组总 box（组内全部柜体包围盒的并集）在组视图坐标系下求三轴区间；
+//   2) 该区间沿视图 X（屏幕左右）各外扩 100，并沿视图 Z 的 +projDir 方向（即组正方向
+//      的相反一侧，朝观察者/相机一侧）再外扩 100；
+//   3) 遍历其他柜体：方向与组正方向不同、包围盒三轴区间与该外扩区间全部重叠，
+//      即判定为侧向柜体（LT_XianTiao 与 LT_ZhuangShiJian 装饰件、无方向/无包围盒的柜体跳过）。
+inline void CAlgorithm::CollectSideCabinets(const std::vector<CabinetInfo>& vecCabinets,
+                                            int groupID,
+                                            const gp_Dir& projDir,
+                                            const gp_Dir& viewUp,
+                                            std::vector<SideCabinetBox2D>& outBoxes)
+{
+	outBoxes.clear();
+	const double angTol = 1.0e-6;   // 方向比较容差（弧度）
+	const double expand = 100.0;    // 组总 box 沿视图左右 / 正方向外侧的外扩量
+	const char*  skipTag = "LT_XianTiao";
+	// 装饰件（封板 / 侧夹门等）不参与侧向柜体收集；分组时侧夹门按包围盒并入组的逻辑不受影响
+	const char*  decoTag = "LT_ZhuangShiJian";
+
+	// 视图 X（屏幕左右）= viewUp × projDir，与 HLR 投影器坐标系一致
+	gp_Vec xVec = gp_Vec(viewUp).Crossed(gp_Vec(projDir));
+	if (xVec.Magnitude() < 1.0e-9)
+		return;
+	const gp_Dir viewX(xVec);
+	// 组正方向 = 视线反向（projDir 为 HLR 投影方向，指向观察者）
+	const gp_Dir groupDir(-projDir.X(), -projDir.Y(), -projDir.Z());
+
+	// 组总 box 的视图坐标三轴区间（仅含有包围盒的组内柜体）
+	double gMin[3] = { 0.0, 0.0, 0.0 };
+	double gMax[3] = { 0.0, 0.0, 0.0 };
+	bool hasGroupBox = false;
+	for (size_t i = 0; i < vecCabinets.size(); ++i)
+	{
+		const CabinetInfo& cab = vecCabinets[i];
+		if (cab.groupID != groupID || !cab.hasBox)
+			continue;
+		double mn[3], mx[3];
+		CabinetBoxInView(cab, viewX, viewUp, projDir, mn, mx);
+		if (!hasGroupBox)
+		{
+			for (int k = 0; k < 3; ++k)
+			{
+				gMin[k] = mn[k];
+				gMax[k] = mx[k];
+			}
+			hasGroupBox = true;
+			continue;
+		}
+		for (int k = 0; k < 3; ++k)
+		{
+			if (mn[k] < gMin[k]) gMin[k] = mn[k];
+			if (mx[k] > gMax[k]) gMax[k] = mx[k];
+		}
+	}
+	if (!hasGroupBox)
+		return;
+	gMin[0] -= expand;              // 视图左右各外扩 100
+	gMax[0] += expand;
+	gMax[2] += expand;              // 视图 Z 的 +projDir 方向再外扩 100（朝观察者一侧）
+
+	// 其他方向、且与外扩后的组总 box 三轴区间都重叠的柜体
+	for (size_t i = 0; i < vecCabinets.size(); ++i)
+	{
+		const CabinetInfo& cab = vecCabinets[i];
+		if (cab.groupID == groupID)          // 本组柜体不重复收集
+			continue;
+		if (!cab.hasBox || !cab.hasFrontDir) // 无法判定方向或位置的柜体跳过
+			continue;
+		if (cab.label.find(skipTag) != std::string::npos)
+			continue;
+		if (cab.label.find(decoTag) != std::string::npos)   // 封板 / 侧夹门等装饰件不算侧向柜体
+			continue;
+		if (cab.frontDir.IsEqual(groupDir, angTol))   // 同向柜体不属于侧向
+			continue;
+
+		double mn[3], mx[3];
+		CabinetBoxInView(cab, viewX, viewUp, projDir, mn, mx);
+		bool crossed = true;
+		for (int k = 0; k < 3; ++k)
+		{
+			if (mn[k] > gMax[k] || mx[k] < gMin[k])
+			{
+				crossed = false;
+				break;
+			}
+		}
+		if (!crossed)
+			continue;
+
+		SideCabinetBox2D box;
+		box.cabinetIndex = i;
+		box.minX = mn[0];
+		box.maxX = mx[0];
+		box.minY = mn[1];
+		box.maxY = mx[1];
+		outBoxes.push_back(box);
 	}
 }

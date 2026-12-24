@@ -52,7 +52,9 @@ namespace
     const wchar_t* kWndClassName = L"OCCTViewerWindow";
     const UINT kCmdImport          = 40002;   // 菜单命令：文件 -> 导入
     const UINT kCmdExportAxonometric = 40001;   // 菜单命令：图纸 -> 轴测图
+    const UINT kCmdExportElevation = 40004;   // 菜单命令：图纸 -> 立面图
     const UINT kCmdGroupCabinets   = 40003;   // 菜单命令：分组 -> 柜体分组
+    const UINT kCmdShowCabinetNumbers = 40005; // 菜单命令：分组 -> 显示柜号
 }
 
 // ----------------------------------------------------------------------------
@@ -133,7 +135,8 @@ bool COCCTViewer::createWindow(int width, int height, const char* title)
 }
 
 // ----------------------------------------------------------------------------
-// 创建窗口菜单栏："文件"（其下"导入"）、"图纸"（其下"轴测图"）、"分组"（其下"柜体分组"）
+// 创建窗口菜单栏："文件"（其下"导入"）、"图纸"（其下"轴测图/立面图"）、
+// "分组"（其下"柜体分组""显示柜号"）
 void COCCTViewer::createMenu()
 {
     HMENU hBar = CreateMenu();
@@ -150,7 +153,9 @@ void COCCTViewer::createMenu()
     }
     AppendMenuW(hFile, MF_STRING, kCmdImport, L"导入");
     AppendMenuW(hDrawing, MF_STRING, kCmdExportAxonometric, L"轴测图");
+    AppendMenuW(hDrawing, MF_STRING, kCmdExportElevation, L"立面图");
     AppendMenuW(hGroup, MF_STRING, kCmdGroupCabinets, L"柜体分组");
+    AppendMenuW(hGroup, MF_STRING, kCmdShowCabinetNumbers, L"显示柜号");
     AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hFile), L"文件");
     AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hDrawing), L"图纸");
     AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hGroup), L"分组");
@@ -373,13 +378,23 @@ Handle(AIS_TextLabel) COCCTViewer::DisplayText(const gp_Pnt& position,
                                                const Quantity_Color& color, double height,
                                                const char* name)
 {
+    return DisplayText(position, TCollection_ExtendedString(text), color, height, name);
+}
+
+// ----------------------------------------------------------------------------
+// 显示 3D 文字标注（Unicode 文本版）：柜体名称等中文内容按 Unicode 传入
+Handle(AIS_TextLabel) COCCTViewer::DisplayText(const gp_Pnt& position,
+                                               const TCollection_ExtendedString& text,
+                                               const Quantity_Color& color, double height,
+                                               const char* name)
+{
     if (text.IsEmpty() || m_context.IsNull())
     {
         return Handle(AIS_TextLabel)();
     }
 
     Handle(AIS_TextLabel) label = new AIS_TextLabel();
-    label->SetText(TCollection_ExtendedString(text));
+    label->SetText(text);
     label->SetPosition(position);
     label->SetColor(color);
     label->SetHeight(height);
@@ -394,7 +409,7 @@ Handle(AIS_TextLabel) COCCTViewer::DisplayText(const gp_Pnt& position,
     }
     else
     {
-        m_names[label.get()] = std::string(u8"标注 ") + text.ToCString();
+        m_names[label.get()] = std::string(u8"标注 ") + TCollection_AsciiString(text).ToCString();
     }
     return label;
 }
@@ -489,6 +504,7 @@ void COCCTViewer::RemoveAll()
     m_frontPlanes.clear();
     m_sectionProfiles.clear();
     m_groupLabels.clear();      // EraseAll 已一并清除分组编号文字，这里只丢弃句柄
+    m_cabinetNumberLabels.clear();  // 柜号文字同样已被 EraseAll 清除
     // 地面网格不属于模型数据，清空后重新显示，保持场景始终有地面参考；
     // 选择模式传 -1，避免 Display 自动激活选择模式导致网格可高亮、可选中
     if (!m_groundGrid.IsNull())
@@ -781,6 +797,68 @@ void COCCTViewer::onExportAxonometric()
 }
 
 // ----------------------------------------------------------------------------
+// 图纸 -> 立面图：保存对话框选择路径/类型后，先静默执行柜体分组（不在视图中显示
+// A/B/C 编号），再按分组生成正视图并合并导出到同一 PDF / DXF 文件。
+void COCCTViewer::onExportElevation()
+{
+    if (m_cabinets.empty() || m_axonometricShapes.empty())
+    {
+        MessageBoxW(m_hWnd, L"当前没有柜体数据，请先通过\"文件 -> 导入\"导入 txt/json 文件。",
+                    L"立面图", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+
+    wchar_t file[MAX_PATH] = L"cabinets_elevation";
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = m_hWnd;
+    ofn.lpstrFilter = L"PDF 文件 (*.pdf)\0*.pdf\0DXF 文件 (*.dxf)\0*.dxf\0";
+    ofn.lpstrFile   = file;
+    ofn.nMaxFile    = MAX_PATH;
+    ofn.lpstrDefExt = L"pdf";
+    ofn.nFilterIndex = 1;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn))
+    {
+        return;     // 用户取消
+    }
+
+    // 文件类型：优先取用户输入的扩展名，无扩展名时按所选过滤器补全
+    std::wstring wpath(file);
+    std::wstring ext;
+    const size_t dot = wpath.find_last_of(L'.');
+    if (dot != std::wstring::npos)
+    {
+        ext = wpath.substr(dot);
+    }
+    if (_wcsicmp(ext.c_str(), L".pdf") != 0 && _wcsicmp(ext.c_str(), L".dxf") != 0)
+    {
+        wpath += (ofn.nFilterIndex == 2) ? L".dxf" : L".pdf";
+    }
+
+    // 导出接口使用窄路径（dxflib/libharu 走系统代码页），按 ACP 转换
+    char pathA[MAX_PATH * 4] = {};
+    WideCharToMultiByte(CP_ACP, 0, wpath.c_str(), -1, pathA, (int)sizeof(pathA), NULL, NULL);
+
+    // 先执行现有分组算法（只写回 groupID，不显示编号文字，不影响"分组"菜单本身）
+    CAlgorithm::GroupCabinets(m_cabinets);
+
+    const int ret = ExportElevationDrawings(m_axonometricShapes, m_cabinets, pathA);
+
+    std::wstring msg;
+    if (ret == 0)
+    {
+        msg = L"立面图已生成：\n" + wpath;
+        MessageBoxW(m_hWnd, msg.c_str(), L"立面图", MB_ICONINFORMATION | MB_OK);
+    }
+    else
+    {
+        msg = L"立面图生成失败：\n" + wpath;
+        MessageBoxW(m_hWnd, msg.c_str(), L"立面图", MB_ICONERROR | MB_OK);
+    }
+}
+
+// ----------------------------------------------------------------------------
 // 分组 -> 柜体分组：对导入阶段已保存的柜体信息按前置平面分组（CAlgorithm::GroupCabinets），
 // 不同组分配 A、B、C … 编号，并把编号以文字标注到组内每个柜体上。
 // 全程只使用 m_cabinets，不重新读取任何文件。
@@ -858,6 +936,81 @@ void COCCTViewer::clearGroupLabels()
 }
 
 // ----------------------------------------------------------------------------
+// 分组 -> 显示柜号：把每个 Cabinet 的编号（按导入顺序从 1 开始）与名称标注到视图。
+// 与"柜体分组"的 A/B/C 编号相互独立：使用独立句柄列表、蓝色文字并在柜体中心之上
+// 偏移一段高度，避免两类文字重叠；重复点击只刷新，不影响分组编号。
+void COCCTViewer::onShowCabinetNumbers()
+{
+    if (m_cabinets.empty())
+    {
+        MessageBoxW(m_hWnd, L"当前没有柜体数据，请先通过\"文件 -> 导入\"导入 txt/json 文件。",
+                    L"显示柜号", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+
+    clearCabinetNumberLabels();
+
+    size_t shown = 0;
+    std::cout << "\n--- 柜号显示 ---" << std::endl;
+    for (size_t i = 0; i < m_cabinets.size(); ++i)
+    {
+        const CabinetInfo& info = m_cabinets[i];
+        const std::string number = std::to_string(i + 1);
+        const std::string& text = info.name.empty() ? info.label : info.name;
+        std::cout << "  柜体[" << number << "] 名称=" << text << std::endl;
+
+        if (!info.hasLabelPos)
+            continue;
+
+        // 位置：柜体包围盒中心之上偏移（与分组编号错开），偏移量随柜体高度变化
+        double offsetZ = 120.0;
+        if (info.hasBox)
+        {
+            const double h = info.boxMax.Z() - info.boxMin.Z();
+            offsetZ = 0.25 * h + 60.0;
+        }
+        const gp_Pnt pos(info.labelPos.X(), info.labelPos.Y(), info.labelPos.Z() + offsetZ);
+
+        const std::string utf8 = number + " " + text;
+        TCollection_ExtendedString ext(utf8.c_str(), Standard_True);   // UTF-8 -> Unicode
+        const std::string labelName = std::string(u8"柜号 ") + number;
+        Handle(AIS_TextLabel) label = DisplayText(pos, ext,
+                                                 Quantity_Color(Quantity_NOC_BLUE1), 45.0,
+                                                 labelName.c_str());
+        if (!label.IsNull())
+        {
+            m_cabinetNumberLabels.push_back(label);
+            ++shown;
+        }
+    }
+    if (!m_context.IsNull())
+    {
+        m_context->UpdateCurrentViewer();
+    }
+    Redraw();
+    std::cout << "柜号显示完成：柜体=" << m_cabinets.size() << "  标注=" << shown << std::endl;
+}
+
+// ----------------------------------------------------------------------------
+// 清除柜号文字（重新显示柜号或重新导入时调用），不影响分组编号文字
+void COCCTViewer::clearCabinetNumberLabels()
+{
+    if (m_context.IsNull())
+    {
+        m_cabinetNumberLabels.clear();
+        return;
+    }
+    for (size_t i = 0; i < m_cabinetNumberLabels.size(); ++i)
+    {
+        if (m_cabinetNumberLabels[i].IsNull())
+            continue;
+        m_context->Remove(m_cabinetNumberLabels[i], Standard_False);
+        m_names.erase(m_cabinetNumberLabels[i].get());
+    }
+    m_cabinetNumberLabels.clear();
+}
+
+// ----------------------------------------------------------------------------
 // 消息循环：PeekMessage 取消息后立即渲染一帧（OCCT 场景 + ImGui 属性页），
 // 空闲时等待消息或最多 10ms，既保证交互响应又避免空转占满 CPU
 int COCCTViewer::Run()
@@ -928,9 +1081,19 @@ LRESULT COCCTViewer::onMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
             onExportAxonometric();
             return 0;
         }
+        if (LOWORD(wParam) == kCmdExportElevation)
+        {
+            onExportElevation();
+            return 0;
+        }
         if (LOWORD(wParam) == kCmdGroupCabinets)
         {
             onGroupCabinets();
+            return 0;
+        }
+        if (LOWORD(wParam) == kCmdShowCabinetNumbers)
+        {
+            onShowCabinetNumbers();
             return 0;
         }
         break;
