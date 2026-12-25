@@ -62,12 +62,28 @@ int main(int argc, char** argv)
             const CabinetInfo& info = groupCabinets[i];
             if (info.groupID > maxGroup)
                 maxGroup = info.groupID;
-            const std::string code = (info.groupID > 0) ? GroupCode(info.groupID)
-                                                        : std::string("--");
+            std::string code = (info.groupID > 0) ? GroupCode(info.groupID)
+                                                  : std::string("--");
+            if (info.isLine)
+            {
+                // 线条可同时属于多个分组
+                code = u8"线条(";
+                for (size_t g = 0; g < info.lineGroupIDs.size(); ++g)
+                {
+                    if (g > 0)
+                        code += ",";
+                    code += GroupCode(info.lineGroupIDs[g]);
+                }
+                code += (info.lineGroupIDs.empty() ? u8"未归属)" : ")");
+            }
             std::cout << "Cabinet[" << (i + 1) << "] 组=" << code
                       << "  可标注=" << (info.hasLabelPos ? "是" : "否")
                       << "  标注点=(" << info.labelPos.X() << ", " << info.labelPos.Y() << ", "
                       << info.labelPos.Z() << ")  Label=" << info.label << std::endl;
+            if (info.hasBox)
+                std::cout << "    box=(" << info.boxMin.X() << ", " << info.boxMin.Y() << ", "
+                          << info.boxMin.Z() << ")-(" << info.boxMax.X() << ", "
+                          << info.boxMax.Y() << ", " << info.boxMax.Z() << ")" << std::endl;
         }
         std::cout << "分组验证：柜体=" << groupCabinets.size() << " 组数=" << maxGroup << std::endl;
         return 0;

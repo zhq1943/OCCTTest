@@ -51,7 +51,8 @@ public:
 
 	static void GroupBoxByLDir(std::vector<JsonWireItem>& vecWriteItems);
 	static void MoveBoxNoCrossed(std::vector<TxtBoxInfo>& vecAllBoxes);
-	// Cabinets 分组：按前置平面对柜体分组，组号写回 CabinetInfo::groupID（0=不参与分组）
+	// Cabinets 分组：按前置平面对柜体分组，组号写回 CabinetInfo::groupID（0=不参与分组）；
+	// 线条（LT_XianTiao）在柜体与装饰件分组完成后按组总 box 相交归属，可属于多个组
 	static void GroupCabinets(std::vector<CabinetInfo>& vecCabinets);
 	// 侧向柜体收集：用"组总 box 沿组视图左右方向各外扩 100、并沿 +projDir（正方向
 	// 的相反一侧）外扩 100"的新 box，
@@ -177,13 +178,17 @@ inline bool BoxCrossedTol(const gp_Pnt& aMin, const gp_Pnt& aMax,
 }
 
 // Cabinets 分组。规则：
-//   1) Label 含 "LT_XianTiao" 的 Cabinet 不参与分组（groupID 保持 0）；
+//   1) Label 含 "LT_XianTiao" 的是线条模型，不参与方向分组（groupID 保持 0，不显示编号），
+//      在柜体与装饰件分组完成后按组总 box 相交归属（见 6）；
 //   2) Label 含 "LT_ZhuangSJ_CeJiaMen" 的侧夹门不参与方向分组，分组结束后按包围盒交叉补入（见 4）；
 //   3) FrontPlnDir 方向相同（夹角在容差内）的 Cabinet 才可能同组，
 //      缺少 FrontPlnDir / FrontPlnPt 的柜体无法判定方向与位置，同样不参与分组；
 //   4) 同向柜体按 FrontPlnPt 在 FrontPlnDir 上的投影排序，相邻投影间距大于 300 即分为两组；
 //   5) 侧夹门与组内任一柜体的包围盒交叉（容差 10）则并入该组（组号小的优先），
-//      与任何组都不交叉时单独生成一个新组。
+//      与任何组都不交叉时单独生成一个新组；
+//   6) 线条归属：组总 box（组内全部柜体包围盒的并集）沿世界 -Z 向下延伸 100 后与线条
+//      包围盒相交，则把该线条归入该组；同一条线可同时归入多个组，故记入
+//      CabinetInfo::lineGroupIDs，groupID 仍为 0（编号显示忽略线条）。
 // 组号从 1 开始连续编号（显示为 A、B、C …）：先按方向类出现次序，再按投影值由小到大。
 // 入参为导入阶段已保存的 Cabinet 数据，算法本身不读取任何文件。
 inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets) {
@@ -191,10 +196,11 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets) {
 	const double angTol   = 1.0e-6;   // 方向比较的角度容差（弧度）
 	const double maxDist  = 300.0;    // 同向柜体沿 FrontPlnDir 相邻投影的最大间距，超过即不同组
 	const double boxTol   = 10.0;     // 侧夹门与组内柜体包围盒的交叉容差
-	const char*  skipTag  = "LT_XianTiao";
+	const double lineDown = 100.0;    // 线条归属判定：组总 box 向下（世界 -Z）的延伸量
+	const char*  lineTag  = "LT_XianTiao";
 	const char*  doorTag  = "LT_ZhuangSJ_CeJiaMen";
 
-	// 阶段一：区分"不参与分组""侧夹门""参与方向分组"三类柜体
+	// 阶段一：区分"线条""侧夹门""参与方向分组"三类柜体
 	std::vector<size_t> candidates;   // 参与方向分组
 	std::vector<size_t> sideDoors;    // 侧夹门，阶段二按包围盒交叉补入
 	candidates.reserve(vecCabinets.size());
@@ -203,7 +209,9 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets) {
 	{
 		CabinetInfo& info = vecCabinets[i];
 		info.groupID = 0;
-		if (info.label.find(skipTag) != std::string::npos)
+		info.isLine = (info.label.find(lineTag) != std::string::npos);
+		info.lineGroupIDs.clear();
+		if (info.isLine)
 			continue;
 		if (info.label.find(doorTag) != std::string::npos)
 		{
@@ -287,6 +295,55 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets) {
 		if (matched == 0)
 			matched = nextGroupID++;
 		vecCabinets[doorIdx].groupID = matched;
+	}
+
+	// 阶段三：线条归属。柜体与装饰件分组完成后，逐组求组总 box（组内全部柜体包围盒的
+	// 并集），沿世界 -Z 向下延伸 100 后与线条包围盒做相交判断：相交即把该线条归入该组。
+	// 同一条线可同时属于多个组，记录在 lineGroupIDs 中；线条的 groupID 保持 0，
+	// 因此编号显示（及按 groupID 取组内几何的功能）都不会把线条算进去。
+	const int groupCount = nextGroupID - 1;
+	if (groupCount <= 0)
+		return;
+
+	std::vector<gp_Pnt> vecGroupMin(groupCount + 1);
+	std::vector<gp_Pnt> vecGroupMax(groupCount + 1);
+	std::vector<bool>   vecHasGroupBox(groupCount + 1, false);
+	for (size_t i = 0; i < vecCabinets.size(); ++i)
+	{
+		const CabinetInfo& cab = vecCabinets[i];
+		if (cab.groupID <= 0 || cab.groupID > groupCount || !cab.hasBox)
+			continue;
+		if (!vecHasGroupBox[cab.groupID])
+		{
+			vecGroupMin[cab.groupID] = cab.boxMin;
+			vecGroupMax[cab.groupID] = cab.boxMax;
+			vecHasGroupBox[cab.groupID] = true;
+			continue;
+		}
+		gp_Pnt& mn = vecGroupMin[cab.groupID];
+		gp_Pnt& mx = vecGroupMax[cab.groupID];
+		if (cab.boxMin.X() < mn.X()) mn.SetX(cab.boxMin.X());
+		if (cab.boxMin.Y() < mn.Y()) mn.SetY(cab.boxMin.Y());
+		if (cab.boxMin.Z() < mn.Z()) mn.SetZ(cab.boxMin.Z());
+		if (cab.boxMax.X() > mx.X()) mx.SetX(cab.boxMax.X());
+		if (cab.boxMax.Y() > mx.Y()) mx.SetY(cab.boxMax.Y());
+		if (cab.boxMax.Z() > mx.Z()) mx.SetZ(cab.boxMax.Z());
+	}
+
+	for (size_t i = 0; i < vecCabinets.size(); ++i)
+	{
+		CabinetInfo& line = vecCabinets[i];
+		if (!line.isLine || !line.hasBox)
+			continue;
+		for (int g = 1; g <= groupCount; ++g)
+		{
+			if (!vecHasGroupBox[g])
+				continue;
+			// 组总 box 向下延伸 100：只降低 Z 向最小角点
+			const gp_Pnt gMin(vecGroupMin[g].X(), vecGroupMin[g].Y(), vecGroupMin[g].Z() - lineDown);
+			if (BoxCrossedTol(line.boxMin, line.boxMax, gMin, vecGroupMax[g], 0.0))
+				line.lineGroupIDs.push_back(g);
+		}
 	}
 }
 

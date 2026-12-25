@@ -861,6 +861,7 @@ void COCCTViewer::onExportElevation()
 // ----------------------------------------------------------------------------
 // 分组 -> 柜体分组：对导入阶段已保存的柜体信息按前置平面分组（CAlgorithm::GroupCabinets），
 // 不同组分配 A、B、C … 编号，并把编号以文字标注到组内每个柜体上。
+// 线条模型按其归属的多个分组在控制台列出，但不在线条上绘制编号。
 // 全程只使用 m_cabinets，不重新读取任何文件。
 void COCCTViewer::onGroupCabinets()
 {
@@ -903,6 +904,18 @@ void COCCTViewer::onGroupCabinets()
                     ++labelled;
                 }
             }
+        }
+        else if (info.isLine)
+        {
+            // 线条：可同时归属多个分组，只列出归属而不标注编号（groupID 恒为 0）
+            code = u8"线条(";
+            for (size_t g = 0; g < info.lineGroupIDs.size(); ++g)
+            {
+                if (g > 0)
+                    code += ",";
+                code += GroupCode(info.lineGroupIDs[g]);
+            }
+            code += (info.lineGroupIDs.empty() ? u8"未归属)" : ")");
         }
         std::cout << "  柜体[" << (i + 1) << "] 组=" << code
                   << "  Label=" << info.label << "  名称=" << info.name << std::endl;

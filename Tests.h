@@ -183,7 +183,9 @@ struct CabinetInfo
     bool   hasBox = false;             // 柜体几何包围盒是否有效
     gp_Pnt boxMin;                     // 包围盒最小角点（供侧夹门交叉判定）
     gp_Pnt boxMax;                     // 包围盒最大角点
-    int    groupID = 0;                // 分组编号：0=未分组，1=A，2=B …
+    int    groupID = 0;                // 分组编号：0=未分组，1=A，2=B …（线条恒为 0，不参与编号）
+    bool   isLine = false;             // 是否线条模型（Label 含 "LT_XianTiao"）
+    std::vector<int> lineGroupIDs;     // 线条所属分组编号（可同时属于多个组，升序）；非线条为空
     size_t shapeBegin = 0;             // 本柜体几何在导入结果 shapes 中的起始下标
     size_t shapeEnd = 0;               // 本柜体几何在导入结果 shapes 中的结束下标（不含）
 };
