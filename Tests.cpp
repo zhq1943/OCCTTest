@@ -4711,6 +4711,31 @@ static std::string JsonParamName(const nlohmann::json& obj)
     return std::string();
 }
 
+// 取对象内 ParamTable.Label（不存在时返回空串）
+static std::string JsonParamLabel(const nlohmann::json& obj)
+{
+    if (!obj.is_object() || !obj.contains("ParamTable") || !obj["ParamTable"].is_object())
+        return std::string();
+    const nlohmann::json& pt = obj["ParamTable"];
+    if (pt.contains("Label") && pt["Label"].is_string())
+        return pt["Label"].get<std::string>();
+    return std::string();
+}
+
+// 门板类部件判定（按 Label / Name 标签）：
+//   - Label 含 "LT_MianBan"（面板）/ "LT_MianB_MenBan"（平板门）的部件；
+//   - Name 含“门板”的板件（如 Label 为 LT_BanJian、Name 为“门板平板（填充板）”）。
+// 这些部件的几何位于柜体正面一侧，用于导入阶段判定观察者侧
+// （见 NormalizeCabinetFrontDirs），不参与分组编号。
+static bool IsDoorPanelNode(const nlohmann::json& obj)
+{
+    const std::string label = JsonParamLabel(obj);
+    if (label.find("LT_MianBan") != std::string::npos ||
+        label.find("LT_MianB_MenBan") != std::string::npos)
+        return true;
+    return JsonParamName(obj).find(u8"门板") != std::string::npos;
+}
+
 // 解析节点 ParamTable 中的前置平面字段：FrontPlnDir（法向）与 FrontPlnPt（平面上一点）。
 // 两个字段独立解析：某个字段缺失或非法时只把对应的 has 标记置 false，不影响另一个字段。
 static void ParseJsonFrontPlane(const nlohmann::json& obj, JsonFrontPlaneInfo& out)
@@ -5477,6 +5502,8 @@ static std::string CabinetDirectLeafKeys(const nlohmann::json& cab)
 // outFrontPlanes 可选：非空时按对象顺序收集 ParamTable 前置平面信息（与 shapes 一一对应）。
 // outSectionProfiles 可选：非空时按对象顺序收集 Section 截面轮廓数据（与 shapes 一一对应）。
 // outErrors 可选：非空时收集结构错误（Cabinet 名称 + 节点路径 + 原因）。
+// doorPanelBox 可选：非空时累计本 Cabinet 内门板类部件（IsDoorPanelNode）的包围盒，
+// 供导入阶段判定柜体正面朝向（观察者侧）。
 static void CollectCabinetNodeShapes(const nlohmann::json& node,
                                      std::vector<TopoDS_Shape>& shapes,
                                      std::vector<std::string>& names,
@@ -5487,7 +5514,8 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
                                      int& okCount, int& failCount,
                                      std::vector<CabinetStructureError>* outErrors,
                                      const std::string& cabinetName,
-                                     const std::string& nodePath)
+                                     const std::string& nodePath,
+                                     Bnd_Box* doorPanelBox)
 {
     if (!node.is_object())
     {
@@ -5534,6 +5562,8 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
             names.push_back(name);
             AppendFrontPlane(outFrontPlanes, node["Prism"]);
             AppendSectionProfile(outSectionProfiles);
+            if (doorPanelBox != NULL && IsDoorPanelNode(node["Prism"]))
+                BRepBndLib::Add(s, *doorPanelBox);
             ++okCount;
         }
         else
@@ -5554,6 +5584,8 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
             names.push_back(name);
             AppendFrontPlane(outFrontPlanes, node["Box"]);
             AppendSectionProfile(outSectionProfiles);
+            if (doorPanelBox != NULL && IsDoorPanelNode(node["Box"]))
+                BRepBndLib::Add(s, *doorPanelBox);
             ++okCount;
         }
         else
@@ -5584,6 +5616,8 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
                 outSpines->push_back(spine);
             AppendFrontPlane(outFrontPlanes, sweepObj);
             AppendSectionProfile(outSectionProfiles, &section);
+            if (doorPanelBox != NULL && IsDoorPanelNode(sweepObj))
+                BRepBndLib::Add(s, *doorPanelBox);
             ++okCount;
         }
         else
@@ -5610,7 +5644,8 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
                                          prismIdx, boxIdx, sweepIdx, outSpines,
                                          outFrontPlanes, outSectionProfiles, okCount, failCount,
                                          outErrors, cabinetName,
-                                         groupPath + "[" + std::to_string(ci) + "]");
+                                         groupPath + "[" + std::to_string(ci) + "]",
+                                         doorPanelBox);
         }
     }
 }
@@ -5655,6 +5690,83 @@ static void ParseJsonCabinetInfo(const nlohmann::json& cab, CabinetInfo& out)
     out.frontDir    = frontPlane.dir;
     out.hasFrontPt  = frontPlane.hasPt;
     out.frontPt     = frontPlane.pt;
+}
+
+// 前置平面方向归一化：把 CabinetInfo::frontDir 统一成"正面外法向、指向观察者"。
+// 不同来源数据里 FrontPlnDir 的符号口径并不一致（有的指向柜体内部/背面，有的指向观察者），
+// 直接用符号判定观察侧会让立面图看到柜体背面。这里按几何证据统一：
+//   1) 有门板类部件（IsDoorPanelNode）的柜体：门板包围盒中心在柜体包围盒中心的 +dir 一侧
+//      即"已指向观察者"，保持；在 -dir 一侧说明该方向指向柜体内部，取反；
+//   2) 无门板证据的柜体：沿用同方向轴（分量取绝对值）上其他柜体的多数判定；
+//      该轴也没有任何证据时保持原样。
+// votes 与 cabs 一一对应（+1 保持 / -1 取反 / 0 无证据）；flipped 回传被取反的柜体数。
+static void NormalizeCabinetFrontDirs(std::vector<CabinetInfo>& cabs,
+                                      const std::vector<int>& votes,
+                                      int& flipped)
+{
+    const double angTol = 1.0e-6;   // 方向轴比较的角度容差（弧度）
+    flipped = 0;
+
+    // 方向轴（忽略符号）-> 门板侧多数表决
+    struct AxisVote
+    {
+        gp_Dir axis;
+        int    sum;
+        int    count;
+    };
+    std::vector<AxisVote> axisVotes;
+    for (size_t i = 0; i < cabs.size(); ++i)
+    {
+        if (!cabs[i].hasFrontDir)
+            continue;
+        const gp_Dir& d = cabs[i].frontDir;
+        const gp_Dir axis(fabs(d.X()), fabs(d.Y()), fabs(d.Z()));
+        size_t k = 0;
+        for (; k < axisVotes.size(); ++k)
+        {
+            if (axis.IsEqual(axisVotes[k].axis, angTol))
+                break;
+        }
+        if (k == axisVotes.size())
+        {
+            AxisVote v;
+            v.axis = axis;
+            v.sum = 0;
+            v.count = 0;
+            axisVotes.push_back(v);
+        }
+        const int vote = (i < votes.size()) ? votes[i] : 0;
+        if (vote != 0)
+        {
+            axisVotes[k].sum += vote;
+            axisVotes[k].count++;
+        }
+    }
+
+    for (size_t i = 0; i < cabs.size(); ++i)
+    {
+        if (!cabs[i].hasFrontDir)
+            continue;
+        int sign = (i < votes.size()) ? votes[i] : 0;
+        if (sign == 0)
+        {
+            const gp_Dir& d = cabs[i].frontDir;
+            const gp_Dir axis(fabs(d.X()), fabs(d.Y()), fabs(d.Z()));
+            for (size_t k = 0; k < axisVotes.size(); ++k)
+            {
+                if (!axis.IsEqual(axisVotes[k].axis, angTol) || axisVotes[k].count == 0)
+                    continue;
+                sign = (axisVotes[k].sum > 0) ? 1 : -1;
+                break;
+            }
+        }
+        if (sign < 0)
+        {
+            const gp_Dir& d = cabs[i].frontDir;
+            cabs[i].frontDir = gp_Dir(-d.X(), -d.Y(), -d.Z());
+            ++flipped;
+        }
+    }
 }
 
 // 新 test6.txt 结构测试入口：自动识别编码 -> 解析 -> 递归遍历建模 -> 输出 shapes/names。
@@ -5734,6 +5846,8 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
 
     size_t prismIdx = 0, boxIdx = 0, sweepIdx = 0, groundIdx = 0, faceIdx = 0;
     int okCount = 0, failCount = 0, cabCount = 0, groundCount = 0, faceCount = 0;
+    // 与 outCabinets 一一对应的门板侧证据（+1/-1/0），供导入结束时归一化 FrontPlnDir
+    std::vector<int> cabSideVotes;
 
     for (size_t i = 0; i < elements.size(); ++i)
     {
@@ -5766,6 +5880,8 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                                             : cabInfo.name;
                 const size_t shapeBegin = shapes.size();
                 cabInfo.shapeBegin = shapeBegin;
+                // 门板类部件包围盒（用于判定正面朝向/观察者侧），无门板时保持空
+                Bnd_Box doorPanelBox;
 
                 // 结构校验：Children 缺失/为空/类型错误，以及直属层叶节点（平铺结构，
                 // 如 test10_2.txt 的 Component + Prism）。这类节点此前被静默跳过，
@@ -5818,7 +5934,8 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                                                      outFrontPlanes, outSectionProfiles,
                                                      okCount, failCount, outStructureErrors,
                                                      cabName,
-                                                     groupPath + "[" + std::to_string(ni) + "]");
+                                                     groupPath + "[" + std::to_string(ni) + "]",
+                                                     &doorPanelBox);
                     }
                 }
                 // 编号文字位置 = 本柜体全部几何的包围盒中心（柜体无几何时不可标注）
@@ -5842,8 +5959,29 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                         cabInfo.hasBox = true;
                     }
                 }
+                // 门板侧判定（用于后续方向归一化）：门板包围盒中心相对柜体包围盒中心，
+                // 在 FrontPlnDir 上的投影为正说明门板在 +dir 一侧（FrontPlnDir 指向观察者），
+                // 为负说明门板在 -dir 一侧（FrontPlnDir 指向柜体内部/背面，需要取反）。
+                int sideVote = 0;
+                if (cabInfo.hasFrontDir && cabInfo.hasLabelPos && !doorPanelBox.IsVoid())
+                {
+                    double dxmin, dymin, dzmin, dxmax, dymax, dzmax;
+                    doorPanelBox.Get(dxmin, dymin, dzmin, dxmax, dymax, dzmax);
+                    const gp_Pnt doorCenter((dxmin + dxmax) * 0.5,
+                                            (dymin + dymax) * 0.5,
+                                            (dzmin + dzmax) * 0.5);
+                    const double along = gp_Vec(cabInfo.labelPos, doorCenter)
+                                             .Dot(gp_Vec(cabInfo.frontDir));
+                    if (along > 1.0)
+                        sideVote = 1;
+                    else if (along < -1.0)
+                        sideVote = -1;
+                }
                 if (outCabinets != NULL)
+                {
                     outCabinets->push_back(cabInfo);
+                    cabSideVotes.push_back(sideVote);
+                }
             }
         }
         else if (elem.contains("Ground") && elem["Ground"].is_array())
@@ -5906,6 +6044,29 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
             {
                 std::cout << "提示：FaceInfo 条目无有效线段，跳过" << std::endl;
             }
+        }
+    }
+
+    // 导入结束：把 FrontPlnDir 统一成"正面外法向、指向观察者"（详见 NormalizeCabinetFrontDirs），
+    // 并给出数据口径提示（背面口径 -> 已自动取反，不静默处理）
+    int flippedCount = 0;
+    int directionalCount = 0;
+    if (outCabinets != NULL && !outCabinets->empty())
+    {
+        NormalizeCabinetFrontDirs(*outCabinets, cabSideVotes, flippedCount);
+        for (size_t i = 0; i < outCabinets->size(); ++i)
+            if ((*outCabinets)[i].hasFrontDir)
+                ++directionalCount;
+        if (flippedCount > 0 && directionalCount > 0 && flippedCount * 2 >= directionalCount)
+        {
+            std::cout << "提示：检测到 FrontPlnDir 为背面口径（法向指向柜体内部/背离观察者），"
+                      << "已自动取反 " << flippedCount << " 个柜体的方向（共 "
+                      << directionalCount << " 个有方向柜体），统一为正面外法向" << std::endl;
+        }
+        else if (flippedCount > 0)
+        {
+            std::cout << "提示：已取反 " << flippedCount
+                      << " 个 FrontPlnDir 与门板侧不一致的柜体方向（统一为正面外法向）" << std::endl;
         }
     }
 
@@ -6748,8 +6909,46 @@ int ExportAxonometricDrawing(const std::vector<TopoDS_Shape>& shapes,
                ? 0 : -1;
 }
 
+// 线条 / 台面 box 的斜线填充：在 2D 矩形范围内生成 45° 平行线段（剖面线）。
+// 直线族 y = x + c，相邻直线的垂直间距 = spacing（模型单位），
+// 每条直线按矩形 X 区间裁剪后输出两端点折线；矩形退化（宽或高为 0）时不生成。
+static void BuildBoxHatchSegments(double minX, double minY, double maxX, double maxY,
+                                  double spacing,
+                                  std::vector<ProjectedPolyline2D>& outSegments)
+{
+    outSegments.clear();
+    if (spacing <= 0.0)
+        return;
+    const double w = maxX - minX;
+    const double h = maxY - minY;
+    if (w <= 1.0e-9 || h <= 1.0e-9)
+        return;
+
+    const double kSqrt2 = 1.4142135623730951;
+    const double cStep = spacing * kSqrt2;   // y = x + c 的 c 步长（对应垂直间距 spacing）
+    const double cMin = minY - maxX;         // 角点 (maxX, minY)
+    const double cMax = maxY - minX;         // 角点 (minX, maxY)
+    const int count = static_cast<int>((cMax - cMin) / cStep) + 1;
+    for (int i = 0; i < count; ++i)
+    {
+        const double c = cMin + i * cStep;
+        const double xa = std::max(minX, minY - c);
+        const double xb = std::min(maxX, maxY - c);
+        if (xb - xa <= 1.0e-9)
+            continue;
+        ProjectedPolyline2D seg;
+        seg.points.push_back(gp_Pnt2d(xa, xa + c));
+        seg.points.push_back(gp_Pnt2d(xb, xb + c));
+        outSegments.push_back(seg);
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 立面图通用导出：按组生成正视图并合并到同一文件。
+// 除组内柜体（HLR 消隐实线）与侧向柜体（虚线框 + 对角线）外，还按 CabinetInfo::
+// lineGroupIDs 输出线条（LT_XianTiao）/ 台面组合（LT_TaiMianZuHe）：把各自的世界轴对齐
+// 包围盒沿本组视图方向投影成 2D 矩形，画实线轮廓并按 kHatchSpacing 间距填充 45° 斜线，
+// 分别放在 <组>-LINE / <组>-TOP 图层；同一对象可同时出现在多个组，逐组各画一次。
 // 2D 布局（DXF 使用，PDF 分页时也沿用同一套坐标）：1:1 实物尺寸、底边对齐同一基线
 // （y=0）、相邻立面间隔 kGapBetweenViews，每张图正下方标注"X向立面图"；
 // PDF 每组单独一页 A4 横向，按本页图幅重新等比缩放并居中。
@@ -6798,8 +6997,24 @@ int ExportElevationDrawings(const std::vector<TopoDS_Shape>& shapes,
     }
 
     const double kGapBetweenViews = 100.0;   // 相邻立面图间隙（模型单位，1:1 排布）
-    const char* doorTag = "LT_ZhuangSJ_CeJiaMen";
-    const char* skipTag = "LT_XianTiao";
+    const double kHatchSpacing    = 100.0;   // 线条/台面 box 斜线填充间距（模型单位）
+    const char*  doorTag          = "LT_ZhuangSJ_CeJiaMen";
+    const char*  taiMianTag       = "LT_TaiMianZuHe";
+
+    // 数据缺口提示：线条 / 台面自身没有包围盒（如空 Component、平铺结构未建模）
+    // 或未归属任何组时，无法在立面图中输出，这里一次性给出提示后跳过。
+    for (size_t i = 0; i < cabinets.size(); ++i)
+    {
+        const CabinetInfo& cab = cabinets[i];
+        if (!cab.isLine)
+            continue;
+        if (!cab.hasBox)
+            std::cout << "提示：线条/台面（" << cab.label
+                      << "）没有包围盒，立面图中跳过" << std::endl;
+        else if (cab.lineGroupIDs.empty())
+            std::cout << "提示：线条/台面（" << cab.label
+                      << "）未归属任何组，立面图中不输出" << std::endl;
+    }
 
     // 各立面图的排布结果：组号 / 图中位置 / 图幅最大尺寸（用于统一文字高度）
     struct ViewLabelSlot
@@ -6807,6 +7022,13 @@ int ExportElevationDrawings(const std::vector<TopoDS_Shape>& shapes,
         std::string code;
         double centerX;
         double maxDim;
+    };
+
+    // 线条 / 台面 box 在组视图坐标下的 2D 矩形（轮廓 + 斜线填充）
+    struct NonCabinetBoxDrawing
+    {
+        bool   isTop;                        // true=台面组合（<组>-TOP），false=线条（<组>-LINE）
+        double minX, minY, maxX, maxY;
     };
 
     std::vector<DrawingSheet> sheets;
@@ -6817,12 +7039,15 @@ int ExportElevationDrawings(const std::vector<TopoDS_Shape>& shapes,
     {
         const std::string code = GroupCode(groupID);
 
-        // 1. 收集组内柜体几何与组的正方向（FrontPlnDir）
+        // 1. 收集组内柜体几何与组的正方向（正面外法向，指向观察者）：
+        //    组内参与方向判定的柜体（排除侧夹门、线条/台面组合）按方向投票取多数，
+        //    不再取"数组里第一个有方向的柜体"，避免个别柜体方向异常翻转整组；
+        //    没有可投票的柜体时该组无法确定观察方向，跳过（不回退到侧夹门的方向，
+        //    侧夹门的方向可能与组正面垂直）。
+        const double dirTol = 1.0e-6;
         std::vector<TopoDS_Shape> memberShapes;
-        bool hasDir = false;
-        bool hasFallbackDir = false;
-        gp_Dir frontDir(0.0, 0.0, 1.0);
-        gp_Dir fallbackDir(0.0, 0.0, 1.0);
+        std::vector<gp_Dir> voteDirs;
+        std::vector<int>    voteCounts;
         for (size_t ci = 0; ci < cabinets.size(); ++ci)
         {
             const CabinetInfo& cab = cabinets[ci];
@@ -6836,24 +7061,35 @@ int ExportElevationDrawings(const std::vector<TopoDS_Shape>& shapes,
             }
             if (!cab.hasFrontDir)
                 continue;
-            if (!hasFallbackDir)
-            {
-                fallbackDir = cab.frontDir;
-                hasFallbackDir = true;
-            }
-            // 与分组规则一致：侧夹门、线条不参与组的正方向判定
+            // 与分组规则一致：侧夹门、线条、台面组合不参与组的正方向判定
             const bool isDoor = cab.label.find(doorTag) != std::string::npos;
-            const bool isSkip = cab.label.find(skipTag) != std::string::npos;
-            if (!hasDir && !isDoor && !isSkip)
+            const bool isSkip = IsNonCabinetLabel(cab.label);
+            if (isDoor || isSkip)
+                continue;
+            size_t k = 0;
+            for (; k < voteDirs.size(); ++k)
             {
-                frontDir = cab.frontDir;
-                hasDir = true;
+                if (cab.frontDir.IsEqual(voteDirs[k], dirTol))
+                    break;
             }
+            if (k == voteDirs.size())
+            {
+                voteDirs.push_back(cab.frontDir);
+                voteCounts.push_back(0);
+            }
+            voteCounts[k]++;
         }
-        if (!hasDir && hasFallbackDir)
+        bool hasDir = !voteDirs.empty();
+        gp_Dir frontDir(0.0, 0.0, 1.0);
+        if (hasDir)
         {
-            frontDir = fallbackDir;
-            hasDir = true;
+            size_t best = 0;
+            for (size_t k = 1; k < voteCounts.size(); ++k)
+            {
+                if (voteCounts[k] > voteCounts[best])
+                    best = k;
+            }
+            frontDir = voteDirs[best];
         }
         if (memberShapes.empty())
         {
@@ -6862,15 +7098,15 @@ int ExportElevationDrawings(const std::vector<TopoDS_Shape>& shapes,
         }
         if (!hasDir)
         {
-            std::cout << "提示：组 " << code << " 缺少 FrontPlnDir，无法确定观察方向，跳过" << std::endl;
+            std::cout << "提示：组 " << code
+                      << " 缺少可判定的柜体 FrontPlnDir，无法确定观察方向，跳过" << std::endl;
             continue;
         }
 
         // 2. 正视图：实测 HLR 投影器坐标系的 Z 轴指向观察者（大 z 遮挡小 z），
-        //    因此 projDir 即"视线反向"。相机取在组总 box 的相反一侧（-正方向），
-        //    对应 projDir = -正方向，视线方向为 +正方向；
-        //    此时视图 X 轴（viewUp × projDir）仍是该视线下的屏幕右手方向，无需镜像。
-        const gp_Dir projDir(-frontDir.X(), -frontDir.Y(), -frontDir.Z());
+        //    因此 projDir 即"视线反向"。导入阶段已把 FrontPlnDir 归一化为
+        //    正面外法向（由柜体指向观察者），故 projDir = +frontDir：相机在正面一侧。
+        const gp_Dir projDir = frontDir;
         // 屏幕上方向取世界 +Z；视线平行 Z 轴时回退世界 +X
         const gp_Dir viewUp = (fabs(projDir.Z()) > 0.999999)
                             ? gp_Dir(1.0, 0.0, 0.0)
@@ -6913,8 +7149,44 @@ int ExportElevationDrawings(const std::vector<TopoDS_Shape>& shapes,
             sideLines.push_back(diagB);
         }
 
-        // 4. 投影包围盒（组几何 + 侧向虚线框的并集）-> 底边平移到基线 y=0，
-        //    水平依次排开
+        // 3.1 线条（LT_XianTiao）/ 台面组合（LT_TaiMianZuHe）：按本组视图方向把各自的
+        //     世界轴对齐包围盒 8 角点投影，取视图 X/Y 区间得到 2D 矩形（正交投影即为矩形）。
+        //     同一对象可同时归属多个组，这里按 lineGroupIDs 逐组各画一次；不参与 HLR 遮挡。
+        std::vector<NonCabinetBoxDrawing> nonCabBoxes;
+        const gp_Vec viewXVec = gp_Vec(viewUp).Crossed(gp_Vec(projDir));
+        if (viewXVec.Magnitude() >= 1.0e-9)
+        {
+            const gp_Dir viewX(viewXVec);
+            for (size_t ci = 0; ci < cabinets.size(); ++ci)
+            {
+                const CabinetInfo& cab = cabinets[ci];
+                if (!cab.isLine || !cab.hasBox)
+                    continue;
+                bool inGroup = false;
+                for (size_t g = 0; g < cab.lineGroupIDs.size(); ++g)
+                {
+                    if (cab.lineGroupIDs[g] == groupID)
+                    {
+                        inGroup = true;
+                        break;
+                    }
+                }
+                if (!inGroup)
+                    continue;
+                double mn[3], mx[3];
+                CabinetBoxInView(cab, viewX, viewUp, projDir, mn, mx);
+                NonCabinetBoxDrawing box;
+                box.isTop = cab.label.find(taiMianTag) != std::string::npos;
+                box.minX = mn[0];
+                box.maxX = mx[0];
+                box.minY = mn[1];
+                box.maxY = mx[1];
+                nonCabBoxes.push_back(box);
+            }
+        }
+
+        // 4. 投影包围盒（组几何 + 侧向虚线框 + 线条/台面 box 的并集）-> 底边平移到基线
+        //    y=0，水平依次排开
         double minX = 1.0e300, minY = 1.0e300, maxX = -1.0e300, maxY = -1.0e300;
         for (size_t i = 0; i < viewLines.size(); ++i)
         {
@@ -6937,6 +7209,13 @@ int ExportElevationDrawings(const std::vector<TopoDS_Shape>& shapes,
                 if (p.Y() < minY) minY = p.Y();
                 if (p.Y() > maxY) maxY = p.Y();
             }
+        }
+        for (size_t i = 0; i < nonCabBoxes.size(); ++i)
+        {
+            if (nonCabBoxes[i].minX < minX) minX = nonCabBoxes[i].minX;
+            if (nonCabBoxes[i].maxX > maxX) maxX = nonCabBoxes[i].maxX;
+            if (nonCabBoxes[i].minY < minY) minY = nonCabBoxes[i].minY;
+            if (nonCabBoxes[i].maxY > maxY) maxY = nonCabBoxes[i].maxY;
         }
         if (minX > maxX || minY > maxY)
         {
@@ -6966,8 +7245,16 @@ int ExportElevationDrawings(const std::vector<TopoDS_Shape>& shapes,
                 p.SetY(p.Y() + dy);
             }
         }
+        for (size_t i = 0; i < nonCabBoxes.size(); ++i)
+        {
+            nonCabBoxes[i].minX += dx;
+            nonCabBoxes[i].maxX += dx;
+            nonCabBoxes[i].minY += dy;
+            nonCabBoxes[i].maxY += dy;
+        }
 
         // 5. 本页图纸：组本体（实线，组图层）+ 侧向柜体（虚线，组图层-SIDE）
+        //    + 线条/台面 box（实线轮廓 + 45° 斜线填充，分 <组>-LINE / <组>-TOP 图层）
         DrawingSheet sheet;
         DrawingPolylineGroup polyGroup;
         polyGroup.layer = code;
@@ -6982,6 +7269,49 @@ int ExportElevationDrawings(const std::vector<TopoDS_Shape>& shapes,
             sideGroup.polylines = sideLines;
             sheet.groups.push_back(sideGroup);
         }
+        if (!nonCabBoxes.empty())
+        {
+            DrawingPolylineGroup lineBoxGroup;
+            lineBoxGroup.layer = code + "-LINE";
+            lineBoxGroup.dashed = false;
+            DrawingPolylineGroup topBoxGroup;
+            topBoxGroup.layer = code + "-TOP";
+            topBoxGroup.dashed = false;
+            size_t lineCount = 0;
+            size_t topCount = 0;
+            size_t hatchCount = 0;
+            for (size_t i = 0; i < nonCabBoxes.size(); ++i)
+            {
+                const NonCabinetBoxDrawing& box = nonCabBoxes[i];
+                DrawingPolylineGroup& target = box.isTop ? topBoxGroup : lineBoxGroup;
+                // 矩形轮廓（闭合）
+                ProjectedPolyline2D rect;
+                rect.points.push_back(gp_Pnt2d(box.minX, box.minY));
+                rect.points.push_back(gp_Pnt2d(box.maxX, box.minY));
+                rect.points.push_back(gp_Pnt2d(box.maxX, box.maxY));
+                rect.points.push_back(gp_Pnt2d(box.minX, box.maxY));
+                rect.points.push_back(gp_Pnt2d(box.minX, box.minY));
+                target.polylines.push_back(rect);
+
+                // 45° 斜线填充（剖面线），与轮廓同图层
+                std::vector<ProjectedPolyline2D> hatchSegments;
+                BuildBoxHatchSegments(box.minX, box.minY, box.maxX, box.maxY,
+                                      kHatchSpacing, hatchSegments);
+                hatchCount += hatchSegments.size();
+                target.polylines.insert(target.polylines.end(), hatchSegments.begin(),
+                                        hatchSegments.end());
+                if (box.isTop)
+                    ++topCount;
+                else
+                    ++lineCount;
+            }
+            if (!lineBoxGroup.polylines.empty())
+                sheet.groups.push_back(lineBoxGroup);
+            if (!topBoxGroup.polylines.empty())
+                sheet.groups.push_back(topBoxGroup);
+            std::cout << "  线条 box=" << lineCount << "，台面 box=" << topCount
+                      << "，斜线=" << hatchCount << std::endl;
+        }
         sheets.push_back(sheet);
 
         ViewLabelSlot slot;
@@ -6993,6 +7323,7 @@ int ExportElevationDrawings(const std::vector<TopoDS_Shape>& shapes,
         std::cout << "立面图组 " << code << "：柜体几何=" << memberShapes.size()
                   << " 折线=" << viewLines.size()
                   << " 侧向柜体=" << sideBoxes.size()
+                  << " 线条/台面 box=" << nonCabBoxes.size()
                   << " 图幅 " << viewW << " x " << viewH
                   << " 放置于 x=" << cursorX << std::endl;
 

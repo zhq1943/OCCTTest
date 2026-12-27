@@ -52,14 +52,15 @@ public:
 	static void GroupBoxByLDir(std::vector<JsonWireItem>& vecWriteItems);
 	static void MoveBoxNoCrossed(std::vector<TxtBoxInfo>& vecAllBoxes);
 	// Cabinets 分组：按前置平面对柜体分组，组号写回 CabinetInfo::groupID（0=不参与分组）；
-	// 线条（LT_XianTiao）在柜体与装饰件分组完成后按组总 box 相交归属，可属于多个组
+	// 线条（LT_XianTiao）与台面组合（LT_TaiMianZuHe）在柜体与装饰件分组完成后按组总 box
+	// 相交归属，可属于多个组；二者规则一致
 	static void GroupCabinets(std::vector<CabinetInfo>& vecCabinets);
-	// 侧向柜体收集：用"组总 box 沿组视图左右方向各外扩 100、并沿 +projDir（正方向
-	// 的相反一侧）外扩 100"的新 box，
-	// 找出方向与本组不同、且包围盒与该 box 相交的柜体（LT_XianTiao 与
-	// LT_ZhuangShiJian 装饰件忽略）。
+	// 侧向柜体收集：用"组总 box 沿组视图左右方向各外扩 100、并沿 +projDir（组正方向、
+	// 朝观察者一侧）外扩 100"的新 box，
+	// 找出方向与本组不同、且包围盒与该 box 相交的柜体（LT_XianTiao 线条、
+	// LT_TaiMianZuHe 台面组合与 LT_ZhuangShiJian 装饰件忽略）。
 	// 判定在组视图坐标系（三轴区间重叠）内完成：视图 Z = projDir（HLR 投影方向，
-	// 指向观察者），视图 X = viewUp × projDir（屏幕左右），视图 Y = viewUp（屏幕上下）。
+	// 即组正方向，指向观察者），视图 X = viewUp × projDir（屏幕左右），视图 Y = viewUp（屏幕上下）。
 	// outBoxes 回传各侧向柜体在视图坐标下的投影矩形；本组柜体不会被收集。
 	static void CollectSideCabinets(const std::vector<CabinetInfo>& vecCabinets,
 	                                int groupID,
@@ -91,6 +92,16 @@ inline void CabinetBoxInView(const CabinetInfo& info,
 			if (v[k] > mx[k]) mx[k] = v[k];
 		}
 	}
+}
+
+// 立面图相关流程（柜体分组 / 侧向柜体收集 / 立面图导出）中不当作柜体处理的标签：
+// 线条（LT_XianTiao）与台面组合（LT_TaiMianZuHe）规则完全一致——不参与方向分组
+// （groupID 恒为 0）、不参与侧向柜体收集；其几何不参与组内 HLR 投影，
+// 立面图中按各自包围盒单独绘制矩形轮廓 + 45° 斜线填充（按 lineGroupIDs 归属到组）。
+inline bool IsNonCabinetLabel(const std::string& label)
+{
+	return label.find("LT_XianTiao") != std::string::npos ||
+	       label.find("LT_TaiMianZuHe") != std::string::npos;
 }
 
 // 组号 -> 显示编号：1->A、2->B … 26->Z、27->AA（超过 26 组时按字母进位）
@@ -178,7 +189,8 @@ inline bool BoxCrossedTol(const gp_Pnt& aMin, const gp_Pnt& aMax,
 }
 
 // Cabinets 分组。规则：
-//   1) Label 含 "LT_XianTiao" 的是线条模型，不参与方向分组（groupID 保持 0，不显示编号），
+//   1) Label 含 "LT_XianTiao"（线条）或 "LT_TaiMianZuHe"（台面组合）的不当作柜体，
+//      不参与方向分组（groupID 保持 0，不显示编号），两者规则一致，
 //      在柜体与装饰件分组完成后按组总 box 相交归属（见 6）；
 //   2) Label 含 "LT_ZhuangSJ_CeJiaMen" 的侧夹门不参与方向分组，分组结束后按包围盒交叉补入（见 4）；
 //   3) FrontPlnDir 方向相同（夹角在容差内）的 Cabinet 才可能同组，
@@ -186,9 +198,9 @@ inline bool BoxCrossedTol(const gp_Pnt& aMin, const gp_Pnt& aMax,
 //   4) 同向柜体按 FrontPlnPt 在 FrontPlnDir 上的投影排序，相邻投影间距大于 300 即分为两组；
 //   5) 侧夹门与组内任一柜体的包围盒交叉（容差 10）则并入该组（组号小的优先），
 //      与任何组都不交叉时单独生成一个新组；
-//   6) 线条归属：组总 box（组内全部柜体包围盒的并集）沿世界 -Z 向下延伸 100 后与线条
-//      包围盒相交，则把该线条归入该组；同一条线可同时归入多个组，故记入
-//      CabinetInfo::lineGroupIDs，groupID 仍为 0（编号显示忽略线条）。
+//   6) 线条 / 台面组合归属：组总 box（组内全部柜体包围盒的并集）沿世界 -Z 向下延伸 100
+//      后与线条/台面组合包围盒相交，则把它归入该组；同一模型可同时归入多个组，故记入
+//      CabinetInfo::lineGroupIDs，groupID 仍为 0（编号显示忽略线条与台面组合）。
 // 组号从 1 开始连续编号（显示为 A、B、C …）：先按方向类出现次序，再按投影值由小到大。
 // 入参为导入阶段已保存的 Cabinet 数据，算法本身不读取任何文件。
 inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets) {
@@ -196,11 +208,10 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets) {
 	const double angTol   = 1.0e-6;   // 方向比较的角度容差（弧度）
 	const double maxDist  = 300.0;    // 同向柜体沿 FrontPlnDir 相邻投影的最大间距，超过即不同组
 	const double boxTol   = 10.0;     // 侧夹门与组内柜体包围盒的交叉容差
-	const double lineDown = 100.0;    // 线条归属判定：组总 box 向下（世界 -Z）的延伸量
-	const char*  lineTag  = "LT_XianTiao";
+	const double lineDown = 100.0;    // 线条/台面组合归属判定：组总 box 向下（世界 -Z）的延伸量
 	const char*  doorTag  = "LT_ZhuangSJ_CeJiaMen";
 
-	// 阶段一：区分"线条""侧夹门""参与方向分组"三类柜体
+	// 阶段一：区分"线条/台面组合""侧夹门""参与方向分组"三类柜体
 	std::vector<size_t> candidates;   // 参与方向分组
 	std::vector<size_t> sideDoors;    // 侧夹门，阶段二按包围盒交叉补入
 	candidates.reserve(vecCabinets.size());
@@ -209,7 +220,7 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets) {
 	{
 		CabinetInfo& info = vecCabinets[i];
 		info.groupID = 0;
-		info.isLine = (info.label.find(lineTag) != std::string::npos);
+		info.isLine = IsNonCabinetLabel(info.label);
 		info.lineGroupIDs.clear();
 		if (info.isLine)
 			continue;
@@ -297,10 +308,10 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets) {
 		vecCabinets[doorIdx].groupID = matched;
 	}
 
-	// 阶段三：线条归属。柜体与装饰件分组完成后，逐组求组总 box（组内全部柜体包围盒的
-	// 并集），沿世界 -Z 向下延伸 100 后与线条包围盒做相交判断：相交即把该线条归入该组。
-	// 同一条线可同时属于多个组，记录在 lineGroupIDs 中；线条的 groupID 保持 0，
-	// 因此编号显示（及按 groupID 取组内几何的功能）都不会把线条算进去。
+	// 阶段三：线条 / 台面组合归属。柜体与装饰件分组完成后，逐组求组总 box（组内全部柜体
+	// 包围盒的并集），沿世界 -Z 向下延伸 100 后与线条/台面组合包围盒做相交判断：相交即归入该组。
+	// 同一模型可同时属于多个组，记录在 lineGroupIDs 中；线条/台面组合的 groupID 保持 0，
+	// 因此编号显示（及按 groupID 取组内几何的功能）都不会把它们算进去。
 	const int groupCount = nextGroupID - 1;
 	if (groupCount <= 0)
 		return;
@@ -349,10 +360,11 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets) {
 
 // 侧向柜体收集（详见类内声明）。判定流程：
 //   1) 组总 box（组内全部柜体包围盒的并集）在组视图坐标系下求三轴区间；
-//   2) 该区间沿视图 X（屏幕左右）各外扩 100，并沿视图 Z 的 +projDir 方向（即组正方向
-//      的相反一侧，朝观察者/相机一侧）再外扩 100；
+//   2) 该区间沿视图 X（屏幕左右）各外扩 100，并沿视图 Z 的 +projDir 方向（组正方向、
+//      即正面外法向，朝观察者/相机一侧）再外扩 100；
 //   3) 遍历其他柜体：方向与组正方向不同、包围盒三轴区间与该外扩区间全部重叠，
-//      即判定为侧向柜体（LT_XianTiao 与 LT_ZhuangShiJian 装饰件、无方向/无包围盒的柜体跳过）。
+//      即判定为侧向柜体（线条 LT_XianTiao、台面组合 LT_TaiMianZuHe 与 LT_ZhuangShiJian
+//      装饰件、无方向/无包围盒的柜体跳过）。
 inline void CAlgorithm::CollectSideCabinets(const std::vector<CabinetInfo>& vecCabinets,
                                             int groupID,
                                             const gp_Dir& projDir,
@@ -362,7 +374,6 @@ inline void CAlgorithm::CollectSideCabinets(const std::vector<CabinetInfo>& vecC
 	outBoxes.clear();
 	const double angTol = 1.0e-6;   // 方向比较容差（弧度）
 	const double expand = 100.0;    // 组总 box 沿视图左右 / 正方向外侧的外扩量
-	const char*  skipTag = "LT_XianTiao";
 	// 装饰件（封板 / 侧夹门等）不参与侧向柜体收集；分组时侧夹门按包围盒并入组的逻辑不受影响
 	const char*  decoTag = "LT_ZhuangShiJian";
 
@@ -371,8 +382,9 @@ inline void CAlgorithm::CollectSideCabinets(const std::vector<CabinetInfo>& vecC
 	if (xVec.Magnitude() < 1.0e-9)
 		return;
 	const gp_Dir viewX(xVec);
-	// 组正方向 = 视线反向（projDir 为 HLR 投影方向，指向观察者）
-	const gp_Dir groupDir(-projDir.X(), -projDir.Y(), -projDir.Z());
+	// 组正方向 = 正面外法向、指向观察者。projDir 是 HLR 投影方向（Z 轴指向观察者，
+	// 即相机一侧），导入阶段已把 FrontPlnDir 归一化为同一语义，故两者同向。
+	const gp_Dir groupDir = projDir;
 
 	// 组总 box 的视图坐标三轴区间（仅含有包围盒的组内柜体）
 	double gMin[3] = { 0.0, 0.0, 0.0 };
@@ -415,7 +427,7 @@ inline void CAlgorithm::CollectSideCabinets(const std::vector<CabinetInfo>& vecC
 			continue;
 		if (!cab.hasBox || !cab.hasFrontDir) // 无法判定方向或位置的柜体跳过
 			continue;
-		if (cab.label.find(skipTag) != std::string::npos)
+		if (IsNonCabinetLabel(cab.label))    // 线条 / 台面组合不当作柜体
 			continue;
 		if (cab.label.find(decoTag) != std::string::npos)   // 封板 / 侧夹门等装饰件不算侧向柜体
 			continue;

@@ -172,10 +172,11 @@ struct JsonFrontPlaneInfo
 // 菜单"分组"只对这里已保存的数据做计算，不会在点击时重新加载 txt/json 文件。
 struct CabinetInfo
 {
-    std::string label;                 // ParamTable.Label（含 "LT_XianTiao" 的柜体不参与分组）
+    std::string label;                 // ParamTable.Label（含 "LT_XianTiao" / "LT_TaiMianZuHe" 的柜体不参与分组）
     std::string name;                  // ParamTable.Name
     bool   hasFrontDir = false;        // 是否解析到 FrontPlnDir
-    gp_Dir frontDir;                   // 前置平面法向（分组依据：方向相同才可能同组）
+    gp_Dir frontDir;                   // 前置平面法向（导入时已归一化为"正面外法向、指向观察者"；
+                                       // 分组依据：方向相同才可能同组）
     bool   hasFrontPt = false;         // 是否解析到 FrontPlnPt
     gp_Pnt frontPt;                    // 前置平面上一点（沿 frontDir 的间距决定是否同组）
     bool   hasLabelPos = false;        // 编号文字位置是否有效
@@ -184,8 +185,8 @@ struct CabinetInfo
     gp_Pnt boxMin;                     // 包围盒最小角点（供侧夹门交叉判定）
     gp_Pnt boxMax;                     // 包围盒最大角点
     int    groupID = 0;                // 分组编号：0=未分组，1=A，2=B …（线条恒为 0，不参与编号）
-    bool   isLine = false;             // 是否线条模型（Label 含 "LT_XianTiao"）
-    std::vector<int> lineGroupIDs;     // 线条所属分组编号（可同时属于多个组，升序）；非线条为空
+    bool   isLine = false;             // 是否按线条方式处理（Label 含 "LT_XianTiao" 或 "LT_TaiMianZuHe"）
+    std::vector<int> lineGroupIDs;     // 线条/台面组合所属分组编号（可同时属于多个组，升序）；其他为空
     size_t shapeBegin = 0;             // 本柜体几何在导入结果 shapes 中的起始下标
     size_t shapeEnd = 0;               // 本柜体几何在导入结果 shapes 中的结束下标（不含）
 };
@@ -317,19 +318,26 @@ int ExportAxonometricDrawing(const std::vector<TopoDS_Shape>& shapes,
                              const char* title = NULL);
 
 // 立面图通用导出：按 cabinets 中已写入的 groupID 逐组生成正视图。
-//   - 观察方向：相机位于该组总 box 正方向（FrontPlnDir）的相反一侧，
-//     视线方向为 +正方向；屏幕上方向取世界 +Z（视线平行 Z 轴时回退世界 +X）。
+//   - 观察方向：组正方向 = 正面外法向（导入时已归一化，指向观察者），由组内参与方向判定的
+//     柜体投票取多数；相机位于该方向一侧（projDir = +正方向），
+//     屏幕上方向取世界 +Z（视线平行 Z 轴时回退世界 +X）。
 //   - 投影范围：仅该组柜体自身的几何（shapeBegin/shapeEnd 区间），HLR 消隐，
 //     输出范围即该组投影包围盒；Ground / FaceInfo / 未分组柜体不参与。
 //   - 侧向柜体：每组用组总 box 沿视图左右（up × projDir）各外扩 100、并沿 +projDir
-//     （正方向的相反一侧，朝观察者）再外扩 100，收集方向与本组不同且与其相交的柜体
-//     （LT_XianTiao 与 LT_ZhuangShiJian 装饰件除外）；这些柜体只按自身 box 在视图中画
+//     （组正方向，朝观察者）再外扩 100，收集方向与本组不同且与其相交的柜体
+//     （LT_XianTiao 线条、LT_TaiMianZuHe 台面组合与 LT_ZhuangShiJian 装饰件除外）；这些柜体只按自身 box 在视图中画
 //     虚线矩形框 + 两条对角线，不参与遮挡计算，也不影响其在本组立面图中的显示。
+//   - 线条 / 台面组合：按 CabinetInfo::lineGroupIDs 判定归属（同一对象可归属多个组，
+//     每组各画一次；未归属或没有包围盒的跳过）。各自的世界轴对齐包围盒按本组视图方向
+//     投影成 2D 矩形，画实线轮廓 + 45° 斜线填充（间距固定 100 模型单位），
+//     线条放 <组>-LINE 图层、台面组合放 <组>-TOP 图层，填充与轮廓同图层。
+//     它们只用 box 表达结构，不参与 HLR 遮挡计算，叠加绘制在柜体实线之上。
 //   - 多张立面按组号（A、B、C …）从左到右排成一行，1:1 实物尺寸，底边对齐，
 //     相邻立面间隔 100 模型单位；每张图正下方标注"A向立面图"等文字。
 //   - .pdf：libharu，每组一页 A4 横向，每页按本组图幅独立等比缩放居中，
 //     左上角标题、图下方组标题，左下角标注该页精确比例（如"比例 1:13.60"）；
-//     .dxf：dxflib，全部立面写入同一文件，1:1 坐标，每组一个以组号命名的图层。
+//     .dxf：dxflib，全部立面写入同一文件，1:1 坐标，每组一个以组号命名的图层
+//     （另加 <组>-SIDE 侧向柜体、<组>-LINE 线条、<组>-TOP 台面组合图层）。
 // 成功返回 0，失败返回 -1。调用前需先执行分组（CAlgorithm::GroupCabinets）。
 int ExportElevationDrawings(const std::vector<TopoDS_Shape>& shapes,
                             const std::vector<CabinetInfo>& cabinets,
