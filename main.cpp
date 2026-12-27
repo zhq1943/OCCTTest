@@ -12,8 +12,10 @@ int main(int argc, char** argv)
         std::vector<TopoDS_Shape> importShapes;
         std::vector<std::string> importNames;
         std::vector<JsonFrontPlaneInfo> importFrontPlanes;
+        std::vector<CabinetStructureError> importStructureErrors;
         const ImportResult r = ImportGeometryFile(argv[2], importShapes, importNames,
-                                                 NULL, &importFrontPlanes);
+                                                 NULL, &importFrontPlanes, NULL, NULL,
+                                                 &importStructureErrors);
         if (r == ImportResult::Success)
         {
             size_t dirCount = 0, ptCount = 0;
@@ -27,7 +29,13 @@ int main(int argc, char** argv)
             std::cout << "导入成功：生成对象数=" << importShapes.size()
                       << " 前置平面条目=" << importFrontPlanes.size()
                       << "（FrontPlnDir=" << dirCount
-                      << " FrontPlnPt=" << ptCount << "）" << std::endl;
+                      << " FrontPlnPt=" << ptCount << "）"
+                      << " 结构错误=" << importStructureErrors.size() << std::endl;
+            for (size_t i = 0; i < importStructureErrors.size(); ++i)
+            {
+                std::cout << "  结构错误[" << (i + 1) << "] " << importStructureErrors[i].name
+                          << " -> " << importStructureErrors[i].reason << std::endl;
+            }
             return 0;
         }
         if (r == ImportResult::UnknownType)

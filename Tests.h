@@ -190,6 +190,14 @@ struct CabinetInfo
     size_t shapeEnd = 0;               // 本柜体几何在导入结果 shapes 中的结束下标（不含）
 };
 
+// Cabinet 结构错误：导入阶段发现 Cabinet/Children 层级不符合约定时收集，
+// name 为该 Cabinet 的 ParamTable.Name（缺失时按位置兜底），reason 为具体原因。
+struct CabinetStructureError
+{
+    std::string name;      // Cabinet 名称（ParamTable.Name，缺失时为 "Cabinet #序号"）
+    std::string reason;    // 结构错误原因（含 Children/节点路径，便于定位）
+};
+
 // JSON 线框条目统一容器
 struct JsonWireItem
 {
@@ -279,12 +287,15 @@ int JsonBoxTest(const char* file, std::vector<TopoDS_Shape>& boxShapes,
 // outSectionProfiles 可选：非空时回传各对象的 Section 截面轮廓数据（与 shapes 一一对应），
 // Sweep 对象为文件中的原始 Section（不含 XOFFSET/YOFFSET 平移），其余对象 segments 为空；
 // 供属性页"截面轮廓"直接按文件数据绘制，不再从扫掠壳端盖面提取。
+// outStructureErrors 可选：非空时回传 Cabinet 结构错误列表（Name + 原因）。结构问题不阻断
+// 导入，正常节点照常建模；这些错误供导入对话框状态栏提示。
 int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                     std::vector<std::string>& names,
                     std::vector<TopoDS_Shape>* outSpineWires = NULL,
                     std::vector<JsonFrontPlaneInfo>* outFrontPlanes = NULL,
                     std::vector<CabinetInfo>* outCabinets = NULL,
-                    std::vector<SectionProfileData>* outSectionProfiles = NULL);
+                    std::vector<SectionProfileData>* outSectionProfiles = NULL,
+                    std::vector<CabinetStructureError>* outStructureErrors = NULL);
 int ShapeClassTest();
 int CombineBoxTest();
 int ExpandBoxTest();

@@ -5444,10 +5444,39 @@ static TopoDS_Shape BuildBoxNodeSolid(const nlohmann::json& boxObj,
     return BuildBoxSolid(b, index);
 }
 
+// 记录一条 Cabinet 结构错误（outErrors 为空时忽略）
+static void AddCabinetStructureError(std::vector<CabinetStructureError>* outErrors,
+                                     const std::string& name, const std::string& reason)
+{
+    if (outErrors == NULL)
+        return;
+    CabinetStructureError err;
+    err.name = name;
+    err.reason = reason;
+    outErrors->push_back(err);
+}
+
+// Cabinet 直属层（不在 Children 内）出现的叶节点键名，空串表示没有
+static std::string CabinetDirectLeafKeys(const nlohmann::json& cab)
+{
+    static const char* keys[] = { "Prism", "Box", "SweepInfo", "Sweep" };
+    std::string found;
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); ++k)
+    {
+        if (!cab.contains(keys[k]))
+            continue;
+        if (!found.empty())
+            found += "/";
+        found += keys[k];
+    }
+    return found;
+}
+
 // 递归遍历节点树：叶子（Prism/Box/Sweep）逐个建模追加，Component/Polymorphism 仅下钻。
 // outSpines 可选：非空时收集各 Sweep 节点的脊线 wire，供视图红色置顶显示。
 // outFrontPlanes 可选：非空时按对象顺序收集 ParamTable 前置平面信息（与 shapes 一一对应）。
 // outSectionProfiles 可选：非空时按对象顺序收集 Section 截面轮廓数据（与 shapes 一一对应）。
+// outErrors 可选：非空时收集结构错误（Cabinet 名称 + 节点路径 + 原因）。
 static void CollectCabinetNodeShapes(const nlohmann::json& node,
                                      std::vector<TopoDS_Shape>& shapes,
                                      std::vector<std::string>& names,
@@ -5455,10 +5484,42 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
                                      std::vector<TopoDS_Shape>* outSpines,
                                      std::vector<JsonFrontPlaneInfo>* outFrontPlanes,
                                      std::vector<SectionProfileData>* outSectionProfiles,
-                                     int& okCount, int& failCount)
+                                     int& okCount, int& failCount,
+                                     std::vector<CabinetStructureError>* outErrors,
+                                     const std::string& cabinetName,
+                                     const std::string& nodePath)
 {
     if (!node.is_object())
+    {
+        AddCabinetStructureError(outErrors, cabinetName, nodePath + u8" 节点不是 JSON 对象，已跳过");
         return;
+    }
+
+    // 节点自身可识别的键：Prism/Box/SweepInfo/Sweep/Component/Polymorphism/Children。
+    // 一个都没有时该节点无法被解析，属于结构错误（此前是静默跳过）。
+    bool hasKnownKey = false;
+    static const char* objectKeys[] = { "Prism", "Box", "SweepInfo", "Sweep",
+                                        "Component", "Polymorphism" };
+    for (size_t k = 0; k < sizeof(objectKeys) / sizeof(objectKeys[0]); ++k)
+    {
+        if (!node.contains(objectKeys[k]))
+            continue;
+        hasKnownKey = true;
+        if (!node[objectKeys[k]].is_object())
+            AddCabinetStructureError(outErrors, cabinetName,
+                                     nodePath + u8" 的 " + objectKeys[k] +
+                                     u8" 字段不是 JSON 对象，已跳过");
+    }
+    if (node.contains("Children"))
+    {
+        hasKnownKey = true;
+        if (!node["Children"].is_array())
+            AddCabinetStructureError(outErrors, cabinetName,
+                                     nodePath + u8" 的 Children 字段不是数组，已跳过");
+    }
+    if (!hasKnownKey)
+        AddCabinetStructureError(outErrors, cabinetName,
+                                 nodePath + u8" 缺少可识别字段（Prism/Box/SweepInfo/Sweep/Component/Polymorphism/Children），已跳过");
 
     if (node.contains("Prism") && node["Prism"].is_object())
     {
@@ -5536,13 +5597,20 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
     {
         for (size_t gi = 0; gi < node["Children"].size(); ++gi)
         {
+            const std::string groupPath = nodePath + ".Children[" + std::to_string(gi) + "]";
             const nlohmann::json& group = node["Children"][gi];
             if (!group.is_array())
+            {
+                AddCabinetStructureError(outErrors, cabinetName,
+                                         groupPath + u8" 不是数组，已跳过");
                 continue;
+            }
             for (size_t ci = 0; ci < group.size(); ++ci)
                 CollectCabinetNodeShapes(group[ci], shapes, names,
                                          prismIdx, boxIdx, sweepIdx, outSpines,
-                                         outFrontPlanes, outSectionProfiles, okCount, failCount);
+                                         outFrontPlanes, outSectionProfiles, okCount, failCount,
+                                         outErrors, cabinetName,
+                                         groupPath + "[" + std::to_string(ci) + "]");
         }
     }
 }
@@ -5595,13 +5663,15 @@ static void ParseJsonCabinetInfo(const nlohmann::json& cab, CabinetInfo& out)
 // outFrontPlanes 可选：非空时回传各对象 ParamTable 的前置平面信息（与 shapes 一一对应）。
 // outCabinets 可选：非空时回传各 Cabinet 的摘要信息（label / 名称 / 前置平面 / 标注位置）。
 // outSectionProfiles 可选：非空时按对象顺序回传 Section 截面轮廓数据（与 shapes 一一对应）。
+// outStructureErrors 可选：非空时回传 Cabinet 结构错误（Name + 原因），不影响正常节点建模。
 // 返回：0=全部成功；-1=读取/解析失败或存在建模失败条目。
 int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                     std::vector<std::string>& names,
                     std::vector<TopoDS_Shape>* outSpineWires,
                     std::vector<JsonFrontPlaneInfo>* outFrontPlanes,
                     std::vector<CabinetInfo>* outCabinets,
-                    std::vector<SectionProfileData>* outSectionProfiles)
+                    std::vector<SectionProfileData>* outSectionProfiles,
+                    std::vector<CabinetStructureError>* outStructureErrors)
 {
     std::cout << "\n--- JSON 新结构测试（Cabinent/Children，文件: " << file << "）---" << std::endl;
     shapes.clear();
@@ -5614,6 +5684,8 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
         outCabinets->clear();
     if (outSectionProfiles != NULL)
         outSectionProfiles->clear();
+    if (outStructureErrors != NULL)
+        outStructureErrors->clear();
 
     std::string text;
     if (!ReadJsonTextAutoEncoding(file, text))
@@ -5679,25 +5751,74 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
             {
                 const nlohmann::json& cab = cabs[ci];
                 if (!cab.is_object())
+                {
+                    AddCabinetStructureError(outStructureErrors,
+                                             "Cabinet #" + std::to_string(ci + 1),
+                                             u8"Cabinet 节点不是 JSON 对象，已跳过");
                     continue;
+                }
                 ++cabCount;
                 // 柜体摘要信息（分组与编号显示的数据来源）：导入阶段一次性保存
                 CabinetInfo cabInfo;
                 ParseJsonCabinetInfo(cab, cabInfo);
+                const std::string cabName = cabInfo.name.empty()
+                                            ? ("Cabinet #" + std::to_string(ci + 1))
+                                            : cabInfo.name;
                 const size_t shapeBegin = shapes.size();
                 cabInfo.shapeBegin = shapeBegin;
-                if (cab.contains("Children") && cab["Children"].is_array())
+
+                // 结构校验：Children 缺失/为空/类型错误，以及直属层叶节点（平铺结构，
+                // 如 test10_2.txt 的 Component + Prism）。这类节点此前被静默跳过，
+                // 现在记录 Name + 原因；导入本身不中断，其余正常节点照常建模。
+                const std::string directLeaves = CabinetDirectLeafKeys(cab);
+                if (!cab.contains("Children"))
                 {
+                    std::string reason = u8"缺少 Children 数组";
+                    if (!directLeaves.empty())
+                    {
+                        reason += u8"：";
+                        reason += directLeaves;
+                        reason += u8" 位于 Cabinet 直属层，已跳过（未建模）";
+                    }
+                    AddCabinetStructureError(outStructureErrors, cabName, reason);
+                }
+                else if (!cab["Children"].is_array())
+                {
+                    std::string reason = u8"Children 字段不是数组，已跳过";
+                    if (!directLeaves.empty())
+                    {
+                        reason += u8"；Cabinet 直属层存在 ";
+                        reason += directLeaves;
+                        reason += u8"（已跳过）";
+                    }
+                    AddCabinetStructureError(outStructureErrors, cabName, reason);
+                }
+                else
+                {
+                    if (cab["Children"].empty())
+                        AddCabinetStructureError(outStructureErrors, cabName,
+                                                 u8"Children 数组为空");
+                    if (!directLeaves.empty())
+                        AddCabinetStructureError(outStructureErrors, cabName,
+                                                 u8"Cabinet 直属层存在 " + directLeaves +
+                                                 u8"（不在 Children 内），已跳过（未建模）");
                     for (size_t gi = 0; gi < cab["Children"].size(); ++gi)
                     {
+                        const std::string groupPath = "Children[" + std::to_string(gi) + "]";
                         const nlohmann::json& group = cab["Children"][gi];
                         if (!group.is_array())
+                        {
+                            AddCabinetStructureError(outStructureErrors, cabName,
+                                                     groupPath + u8" 不是数组，已跳过");
                             continue;
+                        }
                         for (size_t ni = 0; ni < group.size(); ++ni)
                             CollectCabinetNodeShapes(group[ni], shapes, names,
                                                      prismIdx, boxIdx, sweepIdx, outSpineWires,
                                                      outFrontPlanes, outSectionProfiles,
-                                                     okCount, failCount);
+                                                     okCount, failCount, outStructureErrors,
+                                                     cabName,
+                                                     groupPath + "[" + std::to_string(ni) + "]");
                     }
                 }
                 // 编号文字位置 = 本柜体全部几何的包围盒中心（柜体无几何时不可标注）
@@ -5843,6 +5964,15 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
         std::cout << "柜体信息：条目=" << outCabinets->size()
                   << " FrontPlnDir=" << dirCount << " FrontPlnPt=" << ptCount
                   << " 可标注=" << posCount << std::endl;
+    }
+
+    // Cabinet 结构错误统计（不阻断导入；导入对话框状态栏据此显示红色感叹号）
+    if (outStructureErrors != NULL && !outStructureErrors->empty())
+    {
+        std::cout << "Cabinet 结构错误：" << outStructureErrors->size() << " 项" << std::endl;
+        for (size_t i = 0; i < outStructureErrors->size(); ++i)
+            std::cout << "  [" << (i + 1) << "] " << (*outStructureErrors)[i].name
+                      << " -> " << (*outStructureErrors)[i].reason << std::endl;
     }
 
     return failCount == 0 ? 0 : -1;

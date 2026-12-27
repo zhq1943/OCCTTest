@@ -55,12 +55,15 @@ namespace
     const UINT kCmdExportElevation = 40004;   // 菜单命令：图纸 -> 立面图
     const UINT kCmdGroupCabinets   = 40003;   // 菜单命令：分组 -> 柜体分组
     const UINT kCmdShowCabinetNumbers = 40005; // 菜单命令：分组 -> 显示柜号
+    const float kStatusBarHeight   = 30.0f;   // 底部固定状态栏高度（像素）
 }
 
 // ----------------------------------------------------------------------------
 COCCTViewer::COCCTViewer()
     : m_hWnd(NULL)
     , m_hMenu(NULL)
+    , m_importedObjectCount(0)
+    , m_hasImported(false)
     , m_imguiReady(false)
     , m_lDown(false)
     , m_rDown(false)
@@ -598,7 +601,8 @@ ImportResult ImportGeometryFile(const char* path,
                                 std::vector<TopoDS_Shape>* outSpineWires,
                                 std::vector<JsonFrontPlaneInfo>* outFrontPlanes,
                                 std::vector<CabinetInfo>* outCabinets,
-                                std::vector<SectionProfileData>* outSectionProfiles)
+                                std::vector<SectionProfileData>* outSectionProfiles,
+                                std::vector<CabinetStructureError>* outStructureErrors)
 {
     shapes.clear();
     names.clear();
@@ -618,6 +622,10 @@ ImportResult ImportGeometryFile(const char* path,
     {
         outSectionProfiles->clear();
     }
+    if (outStructureErrors != NULL)
+    {
+        outStructureErrors->clear();
+    }
     if (path == NULL || path[0] == '\0')
     {
         return ImportResult::FormatError;
@@ -630,7 +638,7 @@ ImportResult ImportGeometryFile(const char* path,
     }
 
     if (JsonCabinetTest(path, shapes, names, outSpineWires, outFrontPlanes, outCabinets,
-                        outSectionProfiles) != 0 ||
+                        outSectionProfiles, outStructureErrors) != 0 ||
         shapes.empty())
     {
         return ImportResult::FormatError;
@@ -670,8 +678,10 @@ void COCCTViewer::onImport()
     std::vector<CabinetInfo> cabinets;
     // 各对象的 Section 截面轮廓数据（属性页直接显示，与 shapes 一一对应）
     std::vector<SectionProfileData> sectionProfiles;
+    // Cabinet 结构错误（Name + 原因），导入成功后显示在底部状态栏
+    std::vector<CabinetStructureError> structureErrors;
     const ImportResult result = ImportGeometryFile(pathA, shapes, names, &spineWires, &frontPlanes,
-                                                   &cabinets, &sectionProfiles);
+                                                   &cabinets, &sectionProfiles, &structureErrors);
     if (result == ImportResult::UnknownType)
     {
         MessageBoxW(m_hWnd, L"未知文件类型，导入失败", L"导入", MB_ICONERROR | MB_OK);
@@ -682,6 +692,11 @@ void COCCTViewer::onImport()
         MessageBoxW(m_hWnd, L"导入失败", L"导入", MB_ICONERROR | MB_OK);
         return;
     }
+
+    // 状态栏数据：结构错误不阻断导入，模型照常显示，仅提示错误条数
+    m_structureErrors = structureErrors;
+    m_importedObjectCount = shapes.size();
+    m_hasImported = true;
 
     // 清空旧的几何数据，只保留本次导入结果
     RemoveAll();
@@ -1537,6 +1552,7 @@ void COCCTViewer::renderFrame()
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
     drawPropertyPanel();
+    drawStatusBar();
     ImGui::Render();
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
@@ -1618,7 +1634,9 @@ void COCCTViewer::drawPropertyPanel()
     const float width = (io.DisplaySize.x > kPanelWidth * 1.5f) ? kPanelWidth : io.DisplaySize.x * 0.4f;
 
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - width - 12.0f, 12.0f), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(width, io.DisplaySize.y - 24.0f), ImGuiCond_Always);
+    // 高度让出底部状态栏，避免属性页被状态栏覆盖
+    ImGui::SetNextWindowSize(ImVec2(width, io.DisplaySize.y - kStatusBarHeight - 24.0f),
+                             ImGuiCond_Always);
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize
                                  | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
 
@@ -1748,4 +1766,132 @@ void COCCTViewer::drawPropertyPanel()
     }
 
     ImGui::End();
+}
+
+// ----------------------------------------------------------------------------
+// 底部固定状态栏：无错误时显示"导入成功：N 个对象"；存在 Cabinet 结构错误时
+// 显示红色圆形感叹号 + 错误条数，点击感叹号弹出可滚动的错误详情（模态弹窗）。
+void COCCTViewer::drawStatusBar()
+{
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= kStatusBarHeight)
+    {
+        return;
+    }
+
+    ImGui::SetNextWindowPos(ImVec2(0.0f, io.DisplaySize.y - kStatusBarHeight), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(io.DisplaySize.x, kStatusBarHeight), ImGuiCond_Always);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove
+                                 | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse
+                                 | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings
+                                 | ImGuiWindowFlags_NoBringToFrontOnFocus;
+
+    const float textH = ImGui::GetTextLineHeight();
+    float padY = (kStatusBarHeight - textH) * 0.5f;
+    if (padY < 0.0f)
+    {
+        padY = 0.0f;
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, padY));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.11f, 0.12f, 0.15f, 1.0f));
+    if (ImGui::Begin("##status_bar", NULL, flags))
+    {
+        // 顶部 1 像素分隔线，与 3D 区域区分
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+        drawList->AddLine(ImVec2(0.0f, ImGui::GetWindowPos().y),
+                          ImVec2(io.DisplaySize.x, ImGui::GetWindowPos().y),
+                          IM_COL32(70, 74, 82, 255), 1.0f);
+
+        if (!m_structureErrors.empty())
+        {
+            // 红色圆形感叹号（DrawList 自绘，不依赖字体/图片），透明按钮承接点击
+            const float iconSize = textH;
+            const ImVec2 iconPos = ImGui::GetCursorScreenPos();
+            const float cx = iconPos.x + iconSize * 0.5f;
+            const float cy = iconPos.y + iconSize * 0.5f;
+            ImGui::InvisibleButton("##structure_error_icon", ImVec2(iconSize, iconSize));
+            const bool hovered = ImGui::IsItemHovered();
+            if (hovered)
+            {
+                ImGui::SetTooltip(u8"点击查看结构错误详情");
+            }
+            const ImU32 circleColor = hovered ? IM_COL32(240, 70, 70, 255)
+                                              : IM_COL32(215, 45, 45, 255);
+            drawList->AddCircleFilled(ImVec2(cx, cy), iconSize * 0.5f, circleColor, 24);
+            // 白色感叹号：竖线 + 底部圆点
+            drawList->AddLine(ImVec2(cx, cy - iconSize * 0.28f),
+                              ImVec2(cx, cy + iconSize * 0.10f),
+                              IM_COL32(255, 255, 255, 255), 2.0f);
+            drawList->AddCircleFilled(ImVec2(cx, cy + iconSize * 0.28f), 1.6f,
+                                      IM_COL32(255, 255, 255, 255), 8);
+            if (ImGui::IsItemClicked())
+            {
+                ImGui::OpenPopup("##structure_error_popup");
+            }
+
+            ImGui::SameLine();
+            ImGui::Text(u8"结构错误：%d 项（点击红色感叹号查看详情）",
+                        static_cast<int>(m_structureErrors.size()));
+        }
+        else if (m_hasImported)
+        {
+            ImGui::Text(u8"导入成功：%d 个对象",
+                        static_cast<int>(m_importedObjectCount));
+        }
+        else
+        {
+            ImGui::TextUnformatted(u8"就绪");
+        }
+
+        // 结构错误详情：模态弹窗 + 可滚动列表
+        float popupW = io.DisplaySize.x - 80.0f;
+        if (popupW > 720.0f)
+        {
+            popupW = 720.0f;
+        }
+        if (popupW < 320.0f)
+        {
+            popupW = io.DisplaySize.x - 20.0f;   // 极窄窗口下按窗口宽度自适应
+        }
+        float listH = io.DisplaySize.y * 0.5f;
+        if (listH > 360.0f)
+        {
+            listH = 360.0f;
+        }
+        ImGui::SetNextWindowSize(ImVec2(popupW, listH + 110.0f), ImGuiCond_Appearing);
+        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
+                                ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        if (ImGui::BeginPopupModal("##structure_error_popup", NULL, ImGuiWindowFlags_NoResize))
+        {
+            ImGui::Text(u8"导入结构错误：%d 项",
+                        static_cast<int>(m_structureErrors.size()));
+            ImGui::Separator();
+            if (ImGui::BeginChild("##structure_error_list", ImVec2(0.0f, listH), true))
+            {
+                for (size_t i = 0; i < m_structureErrors.size(); ++i)
+                {
+                    ImGui::PushID(static_cast<int>(i));
+                    ImGui::TextColored(ImVec4(1.0f, 0.38f, 0.38f, 1.0f), u8"名称：%s",
+                                       m_structureErrors[i].name.c_str());
+                    ImGui::TextWrapped(u8"原因：%s", m_structureErrors[i].reason.c_str());
+                    if (i + 1 < m_structureErrors.size())
+                    {
+                        ImGui::Separator();
+                    }
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndChild();
+            if (ImGui::Button(u8"关闭", ImVec2(110.0f, 0.0f)))
+            {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(3);
 }

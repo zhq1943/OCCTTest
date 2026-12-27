@@ -59,13 +59,15 @@ enum class ImportResult
 // outCabinets 可选：非空时回传各 Cabinet 的摘要信息（label / 名称 / 前置平面 / 标注位置）。
 // outSectionProfiles 可选：非空时回传各对象的 Section 截面轮廓数据（与 shapes 一一对应；
 // Sweep 为文件原始 Section，不含 XOFFSET/YOFFSET 平移），供属性页直接绘制轮廓。
+// outStructureErrors 可选：非空时回传 Cabinet 结构错误（Name + 原因），供状态栏提示。
 ImportResult ImportGeometryFile(const char* path,
                                 std::vector<TopoDS_Shape>& shapes,
                                 std::vector<std::string>& names,
                                 std::vector<TopoDS_Shape>* outSpineWires = NULL,
                                 std::vector<JsonFrontPlaneInfo>* outFrontPlanes = NULL,
                                 std::vector<CabinetInfo>* outCabinets = NULL,
-                                std::vector<SectionProfileData>* outSectionProfiles = NULL);
+                                std::vector<SectionProfileData>* outSectionProfiles = NULL,
+                                std::vector<CabinetStructureError>* outStructureErrors = NULL);
 
 class COCCTViewer
 {
@@ -155,6 +157,7 @@ private:
     void shutdownImGui();
     void renderFrame();                             // OCCT 渲染 + ImGui 绘制 + 交换缓冲
     void drawPropertyPanel();                       // 右侧固定属性页
+    void drawStatusBar();                           // 底部固定状态栏 + 结构错误弹窗
     void pick(int x, int y);                        // 左键单击拾取（替换当前选择）
     bool imguiWantsMouse() const;                   // ImGui 是否占用鼠标
     bool imguiWantsKeyboard() const;                // ImGui 是否占用键盘
@@ -198,6 +201,9 @@ private:
     std::map<const AIS_InteractiveObject*, SectionProfileData> m_sectionProfiles; // 对象 Section 截面轮廓（属性页显示）
     std::vector<TopoDS_Shape>        m_axonometricShapes; // 轴测图导出模型
     std::vector<CabinetInfo>         m_cabinets;          // 已导入的柜体信息（分组数据来源）
+    std::vector<CabinetStructureError> m_structureErrors; // 最近一次导入的 Cabinet 结构错误
+    size_t                           m_importedObjectCount; // 最近一次成功导入的对象数（状态栏显示）
+    bool                             m_hasImported;       // 是否已执行过至少一次成功导入
     std::vector<Handle(AIS_TextLabel)> m_groupLabels;     // 分组编号文字（重新分组时先清除）
     std::vector<Handle(AIS_TextLabel)> m_cabinetNumberLabels; // 柜号文字（与分组编号相互独立）
 
