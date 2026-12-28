@@ -5695,17 +5695,38 @@ static void ParseJsonCabinetInfo(const nlohmann::json& cab, CabinetInfo& out)
 // 前置平面方向归一化：把 CabinetInfo::frontDir 统一成"正面外法向、指向观察者"。
 // 不同来源数据里 FrontPlnDir 的符号口径并不一致（有的指向柜体内部/背面，有的指向观察者），
 // 直接用符号判定观察侧会让立面图看到柜体背面。这里按几何证据统一：
-//   1) 有门板类部件（IsDoorPanelNode）的柜体：门板包围盒中心在柜体包围盒中心的 +dir 一侧
-//      即"已指向观察者"，保持；在 -dir 一侧说明该方向指向柜体内部，取反；
-//   2) 无门板证据的柜体：沿用同方向轴（分量取绝对值）上其他柜体的多数判定；
+//   1) FrontPlnPt 落在自身包围盒外超过 1 mm：前平面点可疑。薄封板 / 顶封板的前平面点常取
+//      "整排正面"的位置，落在窄条包围盒外属正常，所以此时只校核方向：
+//      a) 有门板类部件时，用"门板包围盒中心 - 柜体包围盒中心"的偏移定轴：偏移的最大水平
+//         分量达到次大分量的 2 倍时取该轴；否则（如两面开门的转角柜）取箱体水平厚度较小
+//         的轴（薄的一侧是进深方向）；符号取偏移在该轴上的正负（偏移分量为 0 时沿用原符号）；
+//      b) 定出的轴与原方向不同（说明前向轴记错了，如 test10_4 侧排吊柜被记成正面墙的法向）
+//         才换轴，并把前平面点重建为包围盒沿新方向的对应面中心；轴不变时保留原前平面点；
+//      c) 无门板证据时沿用同方向轴上其他柜体的多数符号；无法重建前平面点且轴非轴向时
+//         只把 hasFrontPt 置 false，交由分组阶段跳过，不臆造位置；
+//   2) 前平面点可信的柜体：门板包围盒中心在 +dir 一侧即"已指向观察者"，保持；在 -dir
+//      一侧说明该方向指向柜体内部，取反（平面不变，前平面点无需修改）；
+//   3) 无门板证据的柜体：沿用同方向轴（分量取绝对值）上其他柜体的多数判定，
 //      该轴也没有任何证据时保持原样。
-// votes 与 cabs 一一对应（+1 保持 / -1 取反 / 0 无证据）；flipped 回传被取反的柜体数。
+// votes / doorOffsets 与 cabs 一一对应（+1 保持 / -1 取反 / 0 无证据）；
+// untrusted 回传前平面点越界的柜体数，flipped 回传被取反的柜体数，
+// reaxised 回传方向轴被纠正的柜体数，rebuiltPt 回传前平面点被重建的柜体数。
 static void NormalizeCabinetFrontDirs(std::vector<CabinetInfo>& cabs,
                                       const std::vector<int>& votes,
-                                      int& flipped)
+                                      const std::vector<gp_Vec>& doorOffsets,
+                                      int& untrusted,
+                                      int& flipped,
+                                      int& reaxised,
+                                      int& rebuiltPt)
 {
-    const double angTol = 1.0e-6;   // 方向轴比较的角度容差（弧度）
+    const double angTol   = 1.0e-6;   // 方向轴比较的角度容差（弧度）
+    const double ptTol    = 1.0;      // FrontPlnPt 落在包围盒外的容差（mm）
+    const double offsetTol = 1.0;     // 门板偏移可用的最小量（mm）
+    const double axisRatio = 2.0;     // 换轴时最大水平分量相对次大分量的倍数
+    untrusted = 0;
     flipped = 0;
+    reaxised = 0;
+    rebuiltPt = 0;
 
     // 方向轴（忽略符号）-> 门板侧多数表决
     struct AxisVote
@@ -5745,12 +5766,128 @@ static void NormalizeCabinetFrontDirs(std::vector<CabinetInfo>& cabs,
 
     for (size_t i = 0; i < cabs.size(); ++i)
     {
-        if (!cabs[i].hasFrontDir)
+        CabinetInfo& info = cabs[i];
+        if (!info.hasFrontDir)
             continue;
+
+        // FrontPlnPt 是否可信：必须落在自身包围盒内（容差 1 mm）
+        const bool ptTrusted = info.hasFrontPt && info.hasBox &&
+                               info.frontPt.X() >= info.boxMin.X() - ptTol &&
+                               info.frontPt.X() <= info.boxMax.X() + ptTol &&
+                               info.frontPt.Y() >= info.boxMin.Y() - ptTol &&
+                               info.frontPt.Y() <= info.boxMax.Y() + ptTol &&
+                               info.frontPt.Z() >= info.boxMin.Z() - ptTol &&
+                               info.frontPt.Z() <= info.boxMax.Z() + ptTol;
+
+        if (!ptTrusted)
+        {
+            ++untrusted;
+            // 前平面点越界：薄封板 / 顶封板的前平面点常取"整排正面"的位置，落在自身窄条
+            // 包围盒之外属正常，因此不直接丢弃；只有门板几何说明方向轴也错了时才换轴。
+            //   换轴：方向以门板偏移为准，前平面点按包围盒对应面中心重建；
+            //   不换轴：只按门板证据修正符号，保留原前平面点。
+            const gp_Vec offset = (i < doorOffsets.size()) ? doorOffsets[i]
+                                                           : gp_Vec(0.0, 0.0, 0.0);
+            gp_Dir newDir = info.frontDir;
+            bool axisChanged = false;
+            if (offset.Magnitude() > offsetTol && info.hasBox)
+            {
+                const double ax = fabs(offset.X());
+                const double ay = fabs(offset.Y());
+                int axis = -1;   // 0=世界 X（前向 ±X），1=世界 Y（前向 ±Y）
+                if (ax >= ay * axisRatio)
+                    axis = 0;
+                else if (ay >= ax * axisRatio)
+                    axis = 1;
+                else
+                {
+                    // 两轴都有明显偏移（如两面开门的转角柜）：取箱体水平厚度较小的轴
+                    const double ex = info.boxMax.X() - info.boxMin.X();
+                    const double ey = info.boxMax.Y() - info.boxMin.Y();
+                    axis = (ex <= ey) ? 0 : 1;
+                }
+                // 符号：偏移在该轴上够大就用它的正负，否则沿用原方向在该轴的符号
+                const double comp = (axis == 0) ? offset.X() : offset.Y();
+                const int sign = (comp < -offsetTol) ? -1
+                               : (comp > offsetTol ? 1
+                               : (axis == 0 ? (info.frontDir.X() < 0.0 ? -1 : 1)
+                                            : (info.frontDir.Y() < 0.0 ? -1 : 1)));
+                axisChanged = (axis == 0 && fabs(info.frontDir.X()) < 0.999) ||
+                              (axis == 1 && fabs(info.frontDir.Y()) < 0.999);
+                newDir = (axis == 0) ? gp_Dir(sign, 0.0, 0.0) : gp_Dir(0.0, sign, 0.0);
+            }
+            else
+            {
+                // 没有门板几何证据：沿用同方向轴其他柜体的多数符号
+                const gp_Dir axis(fabs(info.frontDir.X()), fabs(info.frontDir.Y()),
+                                  fabs(info.frontDir.Z()));
+                for (size_t k = 0; k < axisVotes.size(); ++k)
+                {
+                    if (!axis.IsEqual(axisVotes[k].axis, angTol) || axisVotes[k].count == 0)
+                        continue;
+                    if (axisVotes[k].sum < 0)
+                    {
+                        const gp_Dir& d = info.frontDir;
+                        newDir = gp_Dir(-d.X(), -d.Y(), -d.Z());
+                    }
+                    break;
+                }
+            }
+
+            if (!newDir.IsEqual(info.frontDir, angTol))
+            {
+                if (axisChanged)
+                    ++reaxised;
+                else
+                    ++flipped;
+                info.frontDir = newDir;
+            }
+
+            if (axisChanged)
+            {
+                // 前平面点 = 包围盒沿新方向的对应面中心（方向非轴向时无法确定，置为不可用）
+                bool ptRebuilt = false;
+                if (info.hasBox)
+                {
+                    double x = (info.boxMin.X() + info.boxMax.X()) * 0.5;
+                    double y = (info.boxMin.Y() + info.boxMax.Y()) * 0.5;
+                    double z = (info.boxMin.Z() + info.boxMax.Z()) * 0.5;
+                    if (fabs(newDir.X()) > 0.999)
+                    {
+                        x = (newDir.X() > 0.0) ? info.boxMax.X() : info.boxMin.X();
+                        ptRebuilt = true;
+                    }
+                    else if (fabs(newDir.Y()) > 0.999)
+                    {
+                        y = (newDir.Y() > 0.0) ? info.boxMax.Y() : info.boxMin.Y();
+                        ptRebuilt = true;
+                    }
+                    else if (fabs(newDir.Z()) > 0.999)
+                    {
+                        z = (newDir.Z() > 0.0) ? info.boxMax.Z() : info.boxMin.Z();
+                        ptRebuilt = true;
+                    }
+                    if (ptRebuilt)
+                        info.frontPt = gp_Pnt(x, y, z);
+                }
+                if (ptRebuilt)
+                {
+                    info.hasFrontPt = true;
+                    ++rebuiltPt;
+                }
+                else
+                {
+                    info.hasFrontPt = false;   // 无法重建：分组阶段按"缺少 FrontPlnPt"跳过
+                }
+            }
+            continue;
+        }
+
+        // 前平面点可信：沿用门板侧投票只做符号归一化
         int sign = (i < votes.size()) ? votes[i] : 0;
         if (sign == 0)
         {
-            const gp_Dir& d = cabs[i].frontDir;
+            const gp_Dir& d = info.frontDir;
             const gp_Dir axis(fabs(d.X()), fabs(d.Y()), fabs(d.Z()));
             for (size_t k = 0; k < axisVotes.size(); ++k)
             {
@@ -5762,8 +5899,8 @@ static void NormalizeCabinetFrontDirs(std::vector<CabinetInfo>& cabs,
         }
         if (sign < 0)
         {
-            const gp_Dir& d = cabs[i].frontDir;
-            cabs[i].frontDir = gp_Dir(-d.X(), -d.Y(), -d.Z());
+            const gp_Dir& d = info.frontDir;
+            info.frontDir = gp_Dir(-d.X(), -d.Y(), -d.Z());
             ++flipped;
         }
     }
@@ -5848,6 +5985,9 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
     int okCount = 0, failCount = 0, cabCount = 0, groundCount = 0, faceCount = 0;
     // 与 outCabinets 一一对应的门板侧证据（+1/-1/0），供导入结束时归一化 FrontPlnDir
     std::vector<int> cabSideVotes;
+    // 与 outCabinets 一一对应的"门板包围盒中心 - 柜体包围盒中心"偏移（无门板时为零向量），
+    // 供前平面数据不可信时按几何重建前向轴
+    std::vector<gp_Vec> cabDoorOffsets;
 
     for (size_t i = 0; i < elements.size(); ++i)
     {
@@ -5959,10 +6099,12 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                         cabInfo.hasBox = true;
                     }
                 }
-                // 门板侧判定（用于后续方向归一化）：门板包围盒中心相对柜体包围盒中心，
+                // 门板侧判定（用于后续方向归一化）：门板包围盒中心相对柜体包围盒中心的偏移，
                 // 在 FrontPlnDir 上的投影为正说明门板在 +dir 一侧（FrontPlnDir 指向观察者），
-                // 为负说明门板在 -dir 一侧（FrontPlnDir 指向柜体内部/背面，需要取反）。
+                // 为负说明门板在 -dir 一侧（FrontPlnDir 指向柜体内部/背面，需要取反）；
+                // 偏移向量本身留给"前平面数据不可信"的柜体重建前向轴用。
                 int sideVote = 0;
+                gp_Vec doorOffset(0.0, 0.0, 0.0);
                 if (cabInfo.hasFrontDir && cabInfo.hasLabelPos && !doorPanelBox.IsVoid())
                 {
                     double dxmin, dymin, dzmin, dxmax, dymax, dzmax;
@@ -5970,8 +6112,8 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                     const gp_Pnt doorCenter((dxmin + dxmax) * 0.5,
                                             (dymin + dymax) * 0.5,
                                             (dzmin + dzmax) * 0.5);
-                    const double along = gp_Vec(cabInfo.labelPos, doorCenter)
-                                             .Dot(gp_Vec(cabInfo.frontDir));
+                    doorOffset = gp_Vec(cabInfo.labelPos, doorCenter);
+                    const double along = doorOffset.Dot(gp_Vec(cabInfo.frontDir));
                     if (along > 1.0)
                         sideVote = 1;
                     else if (along < -1.0)
@@ -5981,6 +6123,7 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                 {
                     outCabinets->push_back(cabInfo);
                     cabSideVotes.push_back(sideVote);
+                    cabDoorOffsets.push_back(doorOffset);
                 }
             }
         }
@@ -6048,15 +6191,26 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
     }
 
     // 导入结束：把 FrontPlnDir 统一成"正面外法向、指向观察者"（详见 NormalizeCabinetFrontDirs），
-    // 并给出数据口径提示（背面口径 -> 已自动取反，不静默处理）
+    // 并给出数据口径提示（背面口径 -> 已自动取反；前平面点越界 -> 已按门板几何重建，不静默处理）
     int flippedCount = 0;
+    int reaxisCount = 0;
+    int rebuiltPtCount = 0;
+    int untrustedCount = 0;
     int directionalCount = 0;
     if (outCabinets != NULL && !outCabinets->empty())
     {
-        NormalizeCabinetFrontDirs(*outCabinets, cabSideVotes, flippedCount);
+        NormalizeCabinetFrontDirs(*outCabinets, cabSideVotes, cabDoorOffsets,
+                                  untrustedCount, flippedCount, reaxisCount, rebuiltPtCount);
         for (size_t i = 0; i < outCabinets->size(); ++i)
             if ((*outCabinets)[i].hasFrontDir)
                 ++directionalCount;
+        if (reaxisCount > 0 || rebuiltPtCount > 0)
+        {
+            std::cout << "提示：检测到 " << untrustedCount
+                      << " 个柜体的前平面点越界（薄封板/顶封板属正常），其中 " << reaxisCount
+                      << " 个柜体的前向轴按门板几何被纠正、 " << rebuiltPtCount
+                      << " 个前平面点被重建" << std::endl;
+        }
         if (flippedCount > 0 && directionalCount > 0 && flippedCount * 2 >= directionalCount)
         {
             std::cout << "提示：检测到 FrontPlnDir 为背面口径（法向指向柜体内部/背离观察者），"

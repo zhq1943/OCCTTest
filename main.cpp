@@ -63,7 +63,7 @@ int main(int argc, char** argv)
             std::cout << "分组验证失败：未解析到 Cabinet 数据" << std::endl;
             return -1;
         }
-        CAlgorithm::GroupCabinets(groupCabinets);
+        CAlgorithm::GroupCabinets(groupCabinets, groupShapes);
         int maxGroup = 0;
         for (size_t i = 0; i < groupCabinets.size(); ++i)
         {
@@ -132,7 +132,7 @@ int main(int argc, char** argv)
             std::cout << "立面图导出验证失败：未生成任何模型或柜体信息" << std::endl;
             return -1;
         }
-        CAlgorithm::GroupCabinets(elevCabinets);
+        CAlgorithm::GroupCabinets(elevCabinets, elevShapes);
         const int retPdf = ExportElevationDrawings(elevShapes, elevCabinets, argv[3]);
         const int retDxf = ExportElevationDrawings(elevShapes, elevCabinets, argv[4]);
         std::cout << "立面图导出验证：PDF=" << (retPdf == 0 ? "OK" : "FAIL")
@@ -266,6 +266,9 @@ int main(int argc, char** argv)
                 else
                     viewer.DisplayShape(cabinetShapes[i], Quantity_Color(Quantity_NOC_STEELBLUE),
                                         AIS_Shaded, namePtr);
+
+                // 记录该对象在 cabinetShapes 中的下标，双击时据此反查所属 Cabinet
+                viewer.SetLastShapeSourceIndex(i);
 
                 // 该对象的 JSON 参数表前置平面（FrontPlnDir / FrontPlnPt）进入属性页
                 if (i < cabinetFrontPlanes.size())

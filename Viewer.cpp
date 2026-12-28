@@ -66,6 +66,9 @@ COCCTViewer::COCCTViewer()
     , m_hasImported(false)
     , m_imguiReady(false)
     , m_lDown(false)
+    , m_dblClick(false)
+    , m_activeCabinet(-1)
+    , m_cabinetSnapshot(-1)
     , m_rDown(false)
     , m_mDown(false)
     , m_dragging(false)
@@ -104,7 +107,7 @@ bool COCCTViewer::createWindow(int width, int height, const char* title)
     {
         WNDCLASSEXW wc    = {};
         wc.cbSize         = sizeof(wc);
-        wc.style          = CS_OWNDC | CS_HREDRAW | CS_VREDRAW; // OpenGL 必须 CS_OWNDC
+        wc.style          = CS_OWNDC | CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS; // OpenGL 必须 CS_OWNDC；双击需 CS_DBLCLKS
         wc.lpfnWndProc    = &COCCTViewer::wndProcThunk;
         wc.hInstance      = hInst;
         wc.hCursor        = LoadCursorW(NULL, IDC_ARROW);
@@ -242,6 +245,9 @@ void COCCTViewer::destroy()
     m_names.clear();
     m_frontPlanes.clear();
     m_sectionProfiles.clear();
+    m_shapeIndices.clear();
+    m_cabinetCompound.Nullify();
+    m_cabinetHiddenShapes.clear();
     m_context.Nullify();
     m_view.Nullify();
     m_viewer.Nullify();
@@ -495,6 +501,17 @@ void COCCTViewer::SetLastShapeSectionProfile(const SectionProfileData& profile)
 }
 
 // ----------------------------------------------------------------------------
+// 记录最近一次显示对象在导入结果 shapes 中的下标（双击时按 Cabinet 区间反查）
+void COCCTViewer::SetLastShapeSourceIndex(size_t index)
+{
+    if (m_displayed.empty() || m_displayed.back().IsNull())
+    {
+        return;
+    }
+    m_shapeIndices[m_displayed.back().get()] = index;
+}
+
+// ----------------------------------------------------------------------------
 void COCCTViewer::RemoveAll()
 {
     if (m_context.IsNull())
@@ -506,6 +523,10 @@ void COCCTViewer::RemoveAll()
     m_names.clear();
     m_frontPlanes.clear();
     m_sectionProfiles.clear();
+    m_shapeIndices.clear();
+    m_cabinetCompound.Nullify();    // EraseAll 已一并移除合并体
+    m_cabinetHiddenShapes.clear();
+    m_activeCabinet = -1;       // 导入新模型后退出 Cabinet 层级
     m_groupLabels.clear();      // EraseAll 已一并清除分组编号文字，这里只丢弃句柄
     m_cabinetNumberLabels.clear();  // 柜号文字同样已被 EraseAll 清除
     // 地面网格不属于模型数据，清空后重新显示，保持场景始终有地面参考；
@@ -564,6 +585,10 @@ void COCCTViewer::SetDisplayModeAll(AIS_DisplayMode mode)
     for (std::vector<Handle(AIS_Shape)>::iterator it = m_displayed.begin(); it != m_displayed.end(); ++it)
     {
         m_context->SetDisplayMode(*it, mode, Standard_False);
+    }
+    if (!m_cabinetCompound.IsNull())
+    {
+        m_context->SetDisplayMode(m_cabinetCompound, mode, Standard_False);
     }
     m_context->UpdateCurrentViewer();
 }
@@ -718,6 +743,9 @@ void COCCTViewer::onImport()
         else
             DisplayShape(shapes[i], Quantity_Color(Quantity_NOC_STEELBLUE), AIS_Shaded, namePtr);
 
+        // 记录该对象在 shapes 中的下标，双击时据此反查所属 Cabinet
+        SetLastShapeSourceIndex(i);
+
         // 该对象的 JSON 参数表前置平面（FrontPlnDir / FrontPlnPt）进入属性页
         if (i < frontPlanes.size())
         {
@@ -856,7 +884,7 @@ void COCCTViewer::onExportElevation()
     WideCharToMultiByte(CP_ACP, 0, wpath.c_str(), -1, pathA, (int)sizeof(pathA), NULL, NULL);
 
     // 先执行现有分组算法（只写回 groupID，不显示编号文字，不影响"分组"菜单本身）
-    CAlgorithm::GroupCabinets(m_cabinets);
+    CAlgorithm::GroupCabinets(m_cabinets, m_axonometricShapes);
 
     const int ret = ExportElevationDrawings(m_axonometricShapes, m_cabinets, pathA);
 
@@ -888,7 +916,7 @@ void COCCTViewer::onGroupCabinets()
     }
 
     // 算法只写回 groupID，直接作用于已保存的数据
-    CAlgorithm::GroupCabinets(m_cabinets);
+    CAlgorithm::GroupCabinets(m_cabinets, m_axonometricShapes);
 
     // 先清除上一次的编号文字，避免重复叠加
     clearGroupLabels();
@@ -1146,7 +1174,17 @@ LRESULT COCCTViewer::onMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;           // 点击落在 ImGui 面板上，交给 ImGui 处理
         }
         SetCapture(hWnd);
+        m_dblClick = false;     // 普通按下：后续松开按单击处理
+        captureSelectionSnapshot(); // 记录点击前选择，双击无 Cabinet 归属时恢复
         onLButtonDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        return 0;
+    case WM_LBUTTONDBLCLK:
+        if (imguiWantsMouse())
+        {
+            return 0;           // 双击落在 ImGui 面板上，交给 ImGui 处理
+        }
+        SetCapture(hWnd);
+        onLButtonDblClk(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         return 0;
     case WM_LBUTTONUP:
         ReleaseCapture();
@@ -1232,14 +1270,32 @@ void COCCTViewer::onLButtonDown(int x, int y)
 void COCCTViewer::onLButtonUp(int x, int y)
 {
     const bool wasClick = m_lDown && !m_dragging;
+    const bool wasDblClick = m_dblClick;
     m_lDown = false;
+    m_dblClick = false;
     m_lastX = x;
     m_lastY = y;
 
     if (wasClick)
     {
-        pick(x, y);             // 左键单击：拾取并高亮，属性页下一帧自动刷新
+        if (wasDblClick)
+        {
+            pickCabinet(x, y);  // 左键双击：选中该板子所属 Cabinet 的全部板子
+        }
+        else
+        {
+            pick(x, y);         // 左键单击：拾取并高亮，属性页下一帧自动刷新
+        }
     }
+}
+
+// ----------------------------------------------------------------------------
+// 双击消息：Windows 会把第二次按下替换为 WM_LBUTTONDBLCLK，
+// 这里补上普通按下流程（保持旋转/拖动状态一致），松开时按整柜选择处理
+void COCCTViewer::onLButtonDblClk(int x, int y)
+{
+    m_dblClick = true;
+    onLButtonDown(x, y);
 }
 
 // ----------------------------------------------------------------------------
@@ -1561,6 +1617,8 @@ void COCCTViewer::renderFrame()
 
 // ----------------------------------------------------------------------------
 // 左键单击拾取：命中则替换当前选择（OCCT 自动高亮），未命中则清空选择
+// 合并体显示期间：单击合并体保持 Cabinet 层级；单击其他对象或空白则退出
+// Cabinet 层级并恢复原板子显示
 void COCCTViewer::pick(int x, int y)
 {
     if (m_context.IsNull() || m_view.IsNull())
@@ -1569,6 +1627,22 @@ void COCCTViewer::pick(int x, int y)
     }
 
     m_context->MoveTo(x, y, m_view, Standard_False);
+
+    // 单击合并体本身：保持 Cabinet 层级（属性页继续显示柜体）
+    if (!m_cabinetCompound.IsNull() && m_context->HasDetected() &&
+        m_context->DetectedInteractive().get() == m_cabinetCompound.get())
+    {
+        m_context->SelectDetected(AIS_SelectionScheme_Replace);
+        return;
+    }
+
+    // 其他单击目标或空白：先恢复原板子显示，再按原单击逻辑处理
+    if (m_activeCabinet >= 0 || !m_cabinetCompound.IsNull())
+    {
+        clearCabinetCompound();
+    }
+    m_activeCabinet = -1;       // 单击回到单板层级，退出 Cabinet 属性显示
+
     if (m_context->HasDetected())
     {
         m_context->SelectDetected(AIS_SelectionScheme_Replace);
@@ -1577,6 +1651,223 @@ void COCCTViewer::pick(int x, int y)
     {
         m_context->ClearSelected(Standard_False);
     }
+}
+
+// ----------------------------------------------------------------------------
+// 左键双击拾取：把该板子所属 Cabinet 的区间内所有板子合并为一个 Compound 整体
+// 显示并选中（原板子隐藏）。双击空白或无 Cabinet 归属的对象时保持当前选择；
+// 双击当前已显示的合并体或同一 Cabinet 的板子保持幂等。
+void COCCTViewer::pickCabinet(int x, int y)
+{
+    if (m_context.IsNull() || m_view.IsNull())
+    {
+        return;
+    }
+
+    m_context->MoveTo(x, y, m_view, Standard_False);
+    if (!m_context->HasDetected())
+    {
+        // 双击空白：撤销双击第一下产生的单击选择，保持原选择
+        restoreSelectionSnapshot();
+        return;
+    }
+
+    const Handle(AIS_InteractiveObject) detected = m_context->DetectedInteractive();
+
+    // 双击当前合并体：已处于该 Cabinet 状态，保持幂等
+    if (!m_cabinetCompound.IsNull() && detected.get() == m_cabinetCompound.get())
+    {
+        restoreSelectionSnapshot();
+        return;
+    }
+
+    const int cabIndex = cabinetIndexForObject(detected);
+    if (cabIndex < 0)
+    {
+        // 无 Cabinet 归属（脊线/地面线/标注等）：同样保持原选择
+        restoreSelectionSnapshot();
+        return;
+    }
+
+    showCabinetCompound(cabIndex);
+}
+
+// ----------------------------------------------------------------------------
+// 生成并显示 Cabinet 合并体：区间内所有板子装入一个 TopoDS_Compound，
+// 作为一个 AIS_Shape 显示并选中（实体金色高亮），原板子隐藏
+void COCCTViewer::showCabinetCompound(int cabIndex)
+{
+    if (m_context.IsNull() || cabIndex < 0 || cabIndex >= static_cast<int>(m_cabinets.size()))
+    {
+        return;
+    }
+
+    clearCabinetCompound();     // 先退出上一个 Cabinet（恢复其原板子）
+
+    const CabinetInfo& cabinet = m_cabinets[cabIndex];
+    BRep_Builder builder;
+    TopoDS_Compound compound;
+    builder.MakeCompound(compound);
+
+    std::vector<Handle(AIS_Shape)> boards;
+    for (size_t i = 0; i < m_displayed.size(); ++i)
+    {
+        if (m_displayed[i].IsNull())
+        {
+            continue;
+        }
+        std::map<const AIS_InteractiveObject*, size_t>::const_iterator it =
+            m_shapeIndices.find(m_displayed[i].get());
+        if (it == m_shapeIndices.end())
+        {
+            continue;
+        }
+        if (it->second < cabinet.shapeBegin || it->second >= cabinet.shapeEnd)
+        {
+            continue;
+        }
+        builder.Add(compound, m_displayed[i]->Shape());
+        boards.push_back(m_displayed[i]);
+    }
+    if (boards.empty())
+    {
+        return;                 // 该 Cabinet 没有可合并的几何
+    }
+
+    Handle(AIS_Shape) aisCompound = new AIS_Shape(compound);
+    aisCompound->SetColor(Quantity_Color(Quantity_NOC_STEELBLUE));
+    aisCompound->SetDisplayMode(AIS_Shaded);
+    aisCompound->Attributes()->SetFaceBoundaryDraw(Standard_True);
+    m_context->Display(aisCompound, Standard_False);
+    m_names[aisCompound.get()] = std::string(u8"Cabinet 合并体：") + cabinet.name;
+    m_cabinetCompound = aisCompound;
+
+    // 隐藏原板子，合并体成为该柜体唯一可见/可选中的对象
+    for (size_t i = 0; i < boards.size(); ++i)
+    {
+        m_context->Erase(boards[i], Standard_False);
+        m_cabinetHiddenShapes.push_back(boards[i]);
+    }
+
+    m_context->ClearSelected(Standard_False);
+    m_context->AddSelect(aisCompound);
+    m_activeCabinet = cabIndex;
+    m_context->UpdateCurrentViewer();
+}
+
+// ----------------------------------------------------------------------------
+// 移除 Cabinet 合并体并恢复原板子显示（单击空白/其他对象、切换柜体、重新导入前调用）
+void COCCTViewer::clearCabinetCompound()
+{
+    if (m_context.IsNull())
+    {
+        m_cabinetCompound.Nullify();
+        m_cabinetHiddenShapes.clear();
+        m_activeCabinet = -1;
+        return;
+    }
+
+    if (!m_cabinetCompound.IsNull())
+    {
+        m_context->Remove(m_cabinetCompound, Standard_False);
+        m_names.erase(m_cabinetCompound.get());
+        m_cabinetCompound.Nullify();
+    }
+    for (size_t i = 0; i < m_cabinetHiddenShapes.size(); ++i)
+    {
+        if (!m_cabinetHiddenShapes[i].IsNull())
+        {
+            m_context->Display(m_cabinetHiddenShapes[i], Standard_False);
+        }
+    }
+    m_cabinetHiddenShapes.clear();
+    m_activeCabinet = -1;
+    m_context->UpdateCurrentViewer();
+}
+
+// ----------------------------------------------------------------------------
+// 对象所属 Cabinet 下标：按对象记录的 shapes 下标落在 [shapeBegin, shapeEnd) 判定
+int COCCTViewer::cabinetIndexForObject(const Handle(AIS_InteractiveObject)& obj) const
+{
+    if (obj.IsNull())
+    {
+        return -1;
+    }
+    std::map<const AIS_InteractiveObject*, size_t>::const_iterator it =
+        m_shapeIndices.find(obj.get());
+    if (it == m_shapeIndices.end())
+    {
+        return -1;
+    }
+
+    const size_t shapeIndex = it->second;
+    for (size_t i = 0; i < m_cabinets.size(); ++i)
+    {
+        const CabinetInfo& cabinet = m_cabinets[i];
+        if (shapeIndex >= cabinet.shapeBegin && shapeIndex < cabinet.shapeEnd)
+        {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+// ----------------------------------------------------------------------------
+// 记录左键按下前的选择与 Cabinet 层级：双击的第一下会先走单击选择，
+// 若双击最终无 Cabinet 归属（D2）则用这份快照恢复原状态
+void COCCTViewer::captureSelectionSnapshot()
+{
+    m_selectionSnapshot.clear();
+    m_cabinetSnapshot = m_activeCabinet;
+    if (m_context.IsNull())
+    {
+        return;
+    }
+    m_context->InitSelected();
+    while (m_context->MoreSelected())
+    {
+        m_selectionSnapshot.push_back(m_context->SelectedInteractive());
+        m_context->NextSelected();
+    }
+}
+
+// ----------------------------------------------------------------------------
+void COCCTViewer::restoreSelectionSnapshot()
+{
+    if (m_context.IsNull())
+    {
+        return;
+    }
+    // 快照中的对象可能已在双击第一下的单击流程里被移除（如 Cabinet 合并体）。
+    // 若快照处于 Cabinet 层级，则重建同一个 Cabinet 的合并体来恢复原状态；
+    // 否则无法恢复（例如选中的脊线仍在，保持当前状态即可）。
+    bool needRebuildCabinet = false;
+    for (size_t i = 0; i < m_selectionSnapshot.size(); ++i)
+    {
+        if (m_selectionSnapshot[i].IsNull() ||
+            !m_context->IsDisplayed(m_selectionSnapshot[i]))
+        {
+            if (m_cabinetSnapshot >= 0 && m_cabinetSnapshot < static_cast<int>(m_cabinets.size()))
+            {
+                needRebuildCabinet = true;
+                break;
+            }
+            return;
+        }
+    }
+    if (needRebuildCabinet)
+    {
+        showCabinetCompound(m_cabinetSnapshot);
+        return;
+    }
+
+    m_context->ClearSelected(Standard_False);
+    for (size_t i = 0; i < m_selectionSnapshot.size(); ++i)
+    {
+        m_context->AddSelect(m_selectionSnapshot[i]);
+    }
+    m_activeCabinet = m_cabinetSnapshot;
+    m_context->UpdateCurrentViewer();
 }
 
 // ----------------------------------------------------------------------------
@@ -1653,12 +1944,23 @@ void COCCTViewer::drawPropertyPanel()
         ImGui::Separator();
         ImGui::TextWrapped(u8"操作提示：");
         ImGui::BulletText(u8"左键单击模型：选中并高亮");
+        ImGui::BulletText(u8"左键双击板子：选中所属 Cabinet 的全部板子");
         ImGui::BulletText(u8"左键拖动：旋转视图");
         ImGui::BulletText(u8"右键 / 中键拖动：平移视图");
         ImGui::BulletText(u8"滚轮：缩放视图");
         ImGui::BulletText(u8"单击空白处：取消选中");
         ImGui::End();
         return;
+    }
+
+    // ---- Cabinet 层级（双击上溯后显示）----
+    if (m_activeCabinet >= 0 && m_activeCabinet < static_cast<int>(m_cabinets.size()))
+    {
+        drawCabinetPanel(m_activeCabinet);
+        ImGui::Separator();
+        ImGui::TextDisabled(m_cabinetCompound.IsNull()
+                                ? u8"当前选中板子（多选时显示第一块）"
+                                : u8"当前选中对象（Cabinet 合并体）");
     }
 
     // ---- 基本信息 ----
@@ -1766,6 +2068,112 @@ void COCCTViewer::drawPropertyPanel()
     }
 
     ImGui::End();
+}
+
+// ----------------------------------------------------------------------------
+// 属性页 Cabinet 层级：双击上溯到 Cabinet 后显示柜体摘要与当前选中的板子列表
+void COCCTViewer::drawCabinetPanel(int cabIndex)
+{
+    if (cabIndex < 0 || cabIndex >= static_cast<int>(m_cabinets.size()))
+    {
+        return;
+    }
+    const CabinetInfo& cabinet = m_cabinets[cabIndex];
+
+    if (ImGui::CollapsingHeader(u8"Cabinet 信息", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        ImGui::Text(u8"名称：%s", cabinet.name.empty() ? u8"（未命名）" : cabinet.name.c_str());
+        ImGui::Text(u8"Label：%s", cabinet.label.empty() ? u8"（无）" : cabinet.label.c_str());
+        if (cabinet.isLine)
+        {
+            std::string codes;
+            for (size_t i = 0; i < cabinet.lineGroupIDs.size(); ++i)
+            {
+                if (!codes.empty())
+                {
+                    codes += ", ";
+                }
+                codes += GroupCode(cabinet.lineGroupIDs[i]);
+            }
+            ImGui::Text(u8"分组：线条%s", codes.empty() ? u8"（未归属）" : (" " + codes).c_str());
+        }
+        else if (cabinet.groupID > 0)
+        {
+            ImGui::Text(u8"分组：%s（组号 %d）", GroupCode(cabinet.groupID).c_str(), cabinet.groupID);
+        }
+        else
+        {
+            ImGui::TextUnformatted(u8"分组：未分组");
+        }
+
+        ImGui::Text(u8"板子数：%d",
+                    static_cast<int>(cabinet.shapeEnd - cabinet.shapeBegin));
+
+        if (cabinet.hasBox)
+        {
+            ImGui::Text(u8"柜体最小点：%.3f, %.3f, %.3f",
+                        static_cast<double>(cabinet.boxMin.X()),
+                        static_cast<double>(cabinet.boxMin.Y()),
+                        static_cast<double>(cabinet.boxMin.Z()));
+            ImGui::Text(u8"柜体最大点：%.3f, %.3f, %.3f",
+                        static_cast<double>(cabinet.boxMax.X()),
+                        static_cast<double>(cabinet.boxMax.Y()),
+                        static_cast<double>(cabinet.boxMax.Z()));
+        }
+        else
+        {
+            ImGui::TextWrapped(u8"柜体包围盒：未提供");
+        }
+
+        if (cabinet.hasFrontDir)
+            ImGui::Text(u8"FrontPlnDir：%.6g, %.6g, %.6g",
+                        static_cast<double>(cabinet.frontDir.X()),
+                        static_cast<double>(cabinet.frontDir.Y()),
+                        static_cast<double>(cabinet.frontDir.Z()));
+        else
+            ImGui::TextWrapped(u8"FrontPlnDir：未提供");
+        if (cabinet.hasFrontPt)
+            ImGui::Text(u8"FrontPlnPt：%.6g, %.6g, %.6g",
+                        static_cast<double>(cabinet.frontPt.X()),
+                        static_cast<double>(cabinet.frontPt.Y()),
+                        static_cast<double>(cabinet.frontPt.Z()));
+        else
+            ImGui::TextWrapped(u8"FrontPlnPt：未提供");
+    }
+
+    if (ImGui::CollapsingHeader(u8"当前板子列表", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        // 按 CabinetInfo 的 shapes 区间列出全部板子（不依赖当前选择：
+        // 双击后选中的是合并体，逐个板子已隐藏但仍保留在 m_displayed 中）
+        int count = 0;
+        if (ImGui::BeginChild("##cabinet_boards", ImVec2(0.0f, 140.0f), ImGuiChildFlags_Borders))
+        {
+            for (size_t shapeIndex = cabinet.shapeBegin; shapeIndex < cabinet.shapeEnd; ++shapeIndex)
+            {
+                for (size_t i = 0; i < m_displayed.size(); ++i)
+                {
+                    if (m_displayed[i].IsNull())
+                    {
+                        continue;
+                    }
+                    std::map<const AIS_InteractiveObject*, size_t>::const_iterator it =
+                        m_shapeIndices.find(m_displayed[i].get());
+                    if (it == m_shapeIndices.end() || it->second != shapeIndex)
+                    {
+                        continue;
+                    }
+                    ImGui::BulletText("%s", objectName(m_displayed[i]));
+                    ++count;
+                    break;
+                }
+            }
+            if (count == 0)
+            {
+                ImGui::TextUnformatted(u8"（无）");
+            }
+        }
+        ImGui::EndChild();
+    }
 }
 
 // ----------------------------------------------------------------------------

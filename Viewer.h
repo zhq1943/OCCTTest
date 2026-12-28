@@ -14,9 +14,11 @@
 //       viewer.FitAll();
 //       viewer.Run();   // 进入消息循环，关闭窗口后返回
 //   }
-// 交互：左键单击选中 / 左键拖动旋转 / 右键或中键平移 / 滚轮缩放
+// 交互：左键单击选中 / 左键双击把该板子所属 Cabinet 合并为一个整体选中 / 左键拖动旋转 /
+//       右键或中键平移 / 滚轮缩放
 //       F 全图适配，R 重置视角，S 着色，W 线框，1/2/3/4 标准视图，Esc 退出
-// ImGui：右侧固定属性页，选中对象后高亮并实时刷新属性内容
+// ImGui：右侧固定属性页，选中对象后高亮并实时刷新属性内容；
+//       双击进入 Cabinet 层级时属性页显示柜体信息与当前板子列表
 // ============================================================================
 
 #include <Windows.h>
@@ -116,6 +118,11 @@ public:
     // 需紧跟对应的 DisplayShape 调用。
     void SetLastShapeSectionProfile(const SectionProfileData& profile);
 
+    // 记录"最近一次显示的对象"在导入结果 shapes 中的下标，供双击时按
+    // CabinetInfo::shapeBegin/shapeEnd 反查该板子所属 Cabinet。
+    // 需紧跟对应的 DisplayShape 调用；不设置的对象（脊线、标注等）不参与双击上溯。
+    void SetLastShapeSourceIndex(size_t index);
+
     void RemoveAll();                                   // 清空已显示对象
     void FitAll();                                      // 全图适配并刷新
     void Redraw();                                      // 刷新视图
@@ -157,8 +164,15 @@ private:
     void shutdownImGui();
     void renderFrame();                             // OCCT 渲染 + ImGui 绘制 + 交换缓冲
     void drawPropertyPanel();                       // 右侧固定属性页
+    void drawCabinetPanel(int cabIndex);            // 属性页 Cabinet 层级内容（双击上溯后）
     void drawStatusBar();                           // 底部固定状态栏 + 结构错误弹窗
     void pick(int x, int y);                        // 左键单击拾取（替换当前选择）
+    void pickCabinet(int x, int y);                 // 左键双击拾取：把所属 Cabinet 合并为一个整体选中
+    void showCabinetCompound(int cabIndex);         // 生成并显示 Cabinet 合并体（隐藏原板子）
+    void clearCabinetCompound();                    // 移除合并体并恢复原板子显示
+    int  cabinetIndexForObject(const Handle(AIS_InteractiveObject)& obj) const; // 对象所属 Cabinet 下标
+    void captureSelectionSnapshot();                // 记录左键按下前的选择（双击无归属时恢复）
+    void restoreSelectionSnapshot();                // 恢复左键按下前的选择
     bool imguiWantsMouse() const;                   // ImGui 是否占用鼠标
     bool imguiWantsKeyboard() const;                // ImGui 是否占用键盘
     const char* objectName(const Handle(AIS_InteractiveObject)& obj) const;
@@ -169,6 +183,7 @@ private:
 
     void onLButtonDown(int x, int y);
     void onLButtonUp(int x, int y);
+    void onLButtonDblClk(int x, int y);
     void onMouseMove(int x, int y, WPARAM keys);
     void onMouseWheel(short delta);
     void onKeyDown(WPARAM key);
@@ -199,6 +214,7 @@ private:
     std::map<const AIS_InteractiveObject*, std::string> m_names; // 对象名称（属性页显示）
     std::map<const AIS_InteractiveObject*, FrontPlaneInfo> m_frontPlanes; // 对象前置平面（属性页显示）
     std::map<const AIS_InteractiveObject*, SectionProfileData> m_sectionProfiles; // 对象 Section 截面轮廓（属性页显示）
+    std::map<const AIS_InteractiveObject*, size_t> m_shapeIndices; // 对象 -> 导入结果 shapes 下标（双击反查 Cabinet）
     std::vector<TopoDS_Shape>        m_axonometricShapes; // 轴测图导出模型
     std::vector<CabinetInfo>         m_cabinets;          // 已导入的柜体信息（分组数据来源）
     std::vector<CabinetStructureError> m_structureErrors; // 最近一次导入的 Cabinet 结构错误
@@ -206,9 +222,15 @@ private:
     bool                             m_hasImported;       // 是否已执行过至少一次成功导入
     std::vector<Handle(AIS_TextLabel)> m_groupLabels;     // 分组编号文字（重新分组时先清除）
     std::vector<Handle(AIS_TextLabel)> m_cabinetNumberLabels; // 柜号文字（与分组编号相互独立）
+    Handle(AIS_Shape)                m_cabinetCompound;   // 双击上溯后显示的 Cabinet 合并体（无则为空）
+    std::vector<Handle(AIS_Shape)>   m_cabinetHiddenShapes; // 合并体显示期间被隐藏的原板子
 
     bool m_imguiReady;                           // ImGui 是否已初始化
     bool m_lDown;                                // 左键按下（旋转 / 单击选中）
+    bool m_dblClick;                             // 本次左键按下来自双击消息（松开时整柜选择）
+    int  m_activeCabinet;                        // 属性页当前显示 Cabinet 层级的下标（-1 = 单板层级）
+    std::vector<Handle(AIS_InteractiveObject)> m_selectionSnapshot; // 左键按下前的选择
+    int  m_cabinetSnapshot;                      // 左键按下前的 Cabinet 层级下标
     bool m_rDown;                                // 右键按下（平移）
     bool m_mDown;                                // 中键按下（平移）
     bool m_dragging;                             // 左键按下后是否发生拖动（拖动则不触发选中）
