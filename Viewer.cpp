@@ -960,7 +960,7 @@ void COCCTViewer::onGroupCabinets()
             }
             code += (info.lineGroupIDs.empty() ? u8"未归属)" : ")");
         }
-        std::cout << "  柜体[" << (i + 1) << "] 组=" << code
+        std::cout << "  柜体[" << info.cabinetNumber << "] 组=" << code
                   << "  Label=" << info.label << "  名称=" << info.name << std::endl;
     }
     if (!m_context.IsNull())
@@ -992,7 +992,8 @@ void COCCTViewer::clearGroupLabels()
 }
 
 // ----------------------------------------------------------------------------
-// 分组 -> 显示柜号：把每个 Cabinet 的编号（按导入顺序从 1 开始）与名称标注到视图。
+// 分组 -> 显示柜号：把每个 Cabinet 的柜体编号（ParamTable.CabinetNumber，数据无该字段时留空）
+// 与名称标注到视图。
 // 与"柜体分组"的 A/B/C 编号相互独立：使用独立句柄列表、蓝色文字并在柜体中心之上
 // 偏移一段高度，避免两类文字重叠；重复点击只刷新，不影响分组编号。
 void COCCTViewer::onShowCabinetNumbers()
@@ -1011,7 +1012,7 @@ void COCCTViewer::onShowCabinetNumbers()
     for (size_t i = 0; i < m_cabinets.size(); ++i)
     {
         const CabinetInfo& info = m_cabinets[i];
-        const std::string number = std::to_string(i + 1);
+        const std::string& number = info.cabinetNumber;   // 直接使用文件中的柜体编号，缺失时为空
         const std::string& text = info.name.empty() ? info.label : info.name;
         std::cout << "  柜体[" << number << "] 名称=" << text << std::endl;
 
@@ -1027,7 +1028,10 @@ void COCCTViewer::onShowCabinetNumbers()
         }
         const gp_Pnt pos(info.labelPos.X(), info.labelPos.Y(), info.labelPos.Z() + offsetZ);
 
-        const std::string utf8 = number + " " + text;
+        // 有编号时显示"编号 名称"，无编号时只显示名称
+        const std::string utf8 = number.empty() ? text : (number + " " + text);
+        if (utf8.empty())
+            continue;
         TCollection_ExtendedString ext(utf8.c_str(), Standard_True);   // UTF-8 -> Unicode
         const std::string labelName = std::string(u8"柜号 ") + number;
         Handle(AIS_TextLabel) label = DisplayText(pos, ext,
@@ -2082,6 +2086,8 @@ void COCCTViewer::drawCabinetPanel(int cabIndex)
 
     if (ImGui::CollapsingHeader(u8"Cabinet 信息", ImGuiTreeNodeFlags_DefaultOpen))
     {
+        ImGui::Text(u8"柜体编号：%s",
+                    cabinet.cabinetNumber.empty() ? u8"（无）" : cabinet.cabinetNumber.c_str());
         ImGui::Text(u8"名称：%s", cabinet.name.empty() ? u8"（未命名）" : cabinet.name.c_str());
         ImGui::Text(u8"Label：%s", cabinet.label.empty() ? u8"（无）" : cabinet.label.c_str());
         if (cabinet.isLine)

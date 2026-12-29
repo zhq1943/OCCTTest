@@ -84,7 +84,7 @@ int main(int argc, char** argv)
                 }
                 code += (info.lineGroupIDs.empty() ? u8"未归属)" : ")");
             }
-            std::cout << "Cabinet[" << (i + 1) << "] 组=" << code
+            std::cout << "Cabinet[" << info.cabinetNumber << "] 组=" << code
                       << "  可标注=" << (info.hasLabelPos ? "是" : "否")
                       << "  标注点=(" << info.labelPos.X() << ", " << info.labelPos.Y() << ", "
                       << info.labelPos.Z() << ")  Label=" << info.label << std::endl;

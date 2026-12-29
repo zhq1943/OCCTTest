@@ -5497,6 +5497,58 @@ static std::string CabinetDirectLeafKeys(const nlohmann::json& cab)
     return found;
 }
 
+// 从 Prism.Outline / Sweep 路径的 JSON 段数组提取 3D 段（直线 / 圆弧），存入 CabinetInfo::traceSegs：
+// 分组时用"台面轮廓线 / 脚线轨迹"与组总 box 判交归属，不再从建模实体提边。
+// 与建模解析相互独立：字段缺失或非法只跳过该段，不影响导入结果，也不输出错误。
+static void AppendJsonTraceSegs(const nlohmann::json& segArray, std::vector<SweepPathSeg>& out)
+{
+    auto readPt = [](const nlohmann::json& j, gp_Pnt& p) {
+        if (!j.is_object() || !j.contains("x") || !j.contains("y") || !j.contains("z"))
+            return false;
+        if (!j["x"].is_number() || !j["y"].is_number() || !j["z"].is_number())
+            return false;
+        p.SetCoord(j["x"].get<double>(), j["y"].get<double>(), j["z"].get<double>());
+        return true;
+    };
+    if (!segArray.is_array())
+        return;
+    for (size_t i = 0; i < segArray.size(); ++i)
+    {
+        const nlohmann::json& o = segArray[i];
+        if (!o.is_object() || !o.contains("Type") || !o["Type"].is_string())
+            continue;
+        if (!o.contains("Start") || !o.contains("End"))
+            continue;
+        SweepPathSeg seg;
+        seg.isArc = false;
+        if (!readPt(o["Start"], seg.start) || !readPt(o["End"], seg.end))
+            continue;
+        const std::string type = o["Type"].get<std::string>();
+        if (type == "Arc")
+        {
+            if (!o.contains("Center") || !o.contains("Radius") || !o.contains("PlaneNormalDir") ||
+                !o["Radius"].is_number())
+                continue;
+            gp_Pnt center, axisPt;
+            if (!readPt(o["Center"], center) || !readPt(o["PlaneNormalDir"], axisPt))
+                continue;
+            const double r = o["Radius"].get<double>();
+            gp_Vec axis(axisPt.X(), axisPt.Y(), axisPt.Z());
+            if (r <= 1.0e-9 || axis.Magnitude() < 1.0e-9)
+                continue;
+            seg.isArc = true;
+            seg.arcCenter = center;
+            seg.arcRadius = r;
+            seg.arcAxis = gp_Dir(axis);
+        }
+        else if (type != "Segment")
+        {
+            continue;
+        }
+        out.push_back(seg);
+    }
+}
+
 // 递归遍历节点树：叶子（Prism/Box/Sweep）逐个建模追加，Component/Polymorphism 仅下钻。
 // outSpines 可选：非空时收集各 Sweep 节点的脊线 wire，供视图红色置顶显示。
 // outFrontPlanes 可选：非空时按对象顺序收集 ParamTable 前置平面信息（与 shapes 一一对应）。
@@ -5504,6 +5556,8 @@ static std::string CabinetDirectLeafKeys(const nlohmann::json& cab)
 // outErrors 可选：非空时收集结构错误（Cabinet 名称 + 节点路径 + 原因）。
 // doorPanelBox 可选：非空时累计本 Cabinet 内门板类部件（IsDoorPanelNode）的包围盒，
 // 供导入阶段判定柜体正面朝向（观察者侧）。
+// outTraceSegs 可选：非空时收集本 Cabinet 内 Prism 轮廓 / Sweep 轨迹段
+// （台面 / 脚线分组判交使用，见 CabinetInfo::traceSegs）。
 static void CollectCabinetNodeShapes(const nlohmann::json& node,
                                      std::vector<TopoDS_Shape>& shapes,
                                      std::vector<std::string>& names,
@@ -5515,7 +5569,8 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
                                      std::vector<CabinetStructureError>* outErrors,
                                      const std::string& cabinetName,
                                      const std::string& nodePath,
-                                     Bnd_Box* doorPanelBox)
+                                     Bnd_Box* doorPanelBox,
+                                     std::vector<SweepPathSeg>* outTraceSegs)
 {
     if (!node.is_object())
     {
@@ -5555,6 +5610,9 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
         std::string name = JsonParamName(node["Prism"]);
         if (name.empty())
             name = "Prism #" + std::to_string(prismIdx);
+        // 台面轮廓线：按 JSON 原样提取（与建模成败无关），供分组时与组总 box 判交
+        if (outTraceSegs != NULL && node["Prism"].contains("Outline"))
+            AppendJsonTraceSegs(node["Prism"]["Outline"], *outTraceSegs);
         TopoDS_Shape s = BuildPrismNodeSolid(node["Prism"], name, prismIdx);
         if (!s.IsNull())
         {
@@ -5603,6 +5661,9 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
                                          : node["Sweep"];
         ++sweepIdx;
         const std::string name = "Sweep #" + std::to_string(sweepIdx);
+        // 脚线轨迹：按 JSON 的 Sweep 路径原样提取（截面沿路径扫掠，轨迹即路径本身）
+        if (outTraceSegs != NULL && sweepObj.contains("Sweep"))
+            AppendJsonTraceSegs(sweepObj["Sweep"], *outTraceSegs);
         TopoDS_Shape spine;
         SectionProfileData section;
         TopoDS_Shape s = BuildSweepNodeSolid(sweepObj, name, sweepIdx,
@@ -5645,7 +5706,7 @@ static void CollectCabinetNodeShapes(const nlohmann::json& node,
                                          outFrontPlanes, outSectionProfiles, okCount, failCount,
                                          outErrors, cabinetName,
                                          groupPath + "[" + std::to_string(ci) + "]",
-                                         doorPanelBox);
+                                         doorPanelBox, outTraceSegs);
         }
     }
 }
@@ -5670,7 +5731,7 @@ static const nlohmann::json* FindCabinetParamHolder(const nlohmann::json& cab)
     return NULL;
 }
 
-// 取 Cabinet 的摘要信息（Label / Name / FrontPlnDir / FrontPlnPt），供分组与编号显示使用
+// 取 Cabinet 的摘要信息（Label / Name / CabinetNumber / FrontPlnDir / FrontPlnPt），供分组与编号显示使用
 static void ParseJsonCabinetInfo(const nlohmann::json& cab, CabinetInfo& out)
 {
     out = CabinetInfo();
@@ -5683,6 +5744,9 @@ static void ParseJsonCabinetInfo(const nlohmann::json& cab, CabinetInfo& out)
         out.name = paramTable["Name"].get<std::string>();
     if (paramTable.contains("Label") && paramTable["Label"].is_string())
         out.label = paramTable["Label"].get<std::string>();
+    // 柜体编号按文件原样保存（字符串不转数字、不补零）；数据无该字段时保持为空
+    if (paramTable.contains("CabinetNumber") && paramTable["CabinetNumber"].is_string())
+        out.cabinetNumber = paramTable["CabinetNumber"].get<std::string>();
 
     JsonFrontPlaneInfo frontPlane;
     ParseJsonFrontPlane(*holder, frontPlane);
@@ -5733,7 +5797,7 @@ static void NormalizeCabinetFrontDirs(const std::vector<CabinetInfo>& cabs,
         {
             ++untrusted;
             // 数据不可信：只警告，不改写方向与点位（加载的数据一律按文件内容使用）
-            std::cout << "警告：Cabinet[" << (i + 1) << "]"
+            std::cout << "警告：Cabinet[" << info.cabinetNumber << "]"
                       << (info.name.empty() ? std::string() : (" " + info.name))
                       << " 的前平面数据不可信：";
             if (!info.hasFrontPt)
@@ -5757,7 +5821,7 @@ static void NormalizeCabinetFrontDirs(const std::vector<CabinetInfo>& cabs,
         if (i < votes.size() && votes[i] < 0)
         {
             ++mismatched;
-            std::cout << "警告：Cabinet[" << (i + 1) << "]"
+            std::cout << "警告：Cabinet[" << info.cabinetNumber << "]"
                       << (info.name.empty() ? std::string() : (" " + info.name))
                       << " 的 FrontPlnDir=(" << info.frontDir.X() << ", " << info.frontDir.Y()
                       << ", " << info.frontDir.Z() << ") 指向柜体内部（门板在 -dir 一侧），"
@@ -5936,7 +6000,9 @@ int JsonCabinetTest(const char* file, std::vector<TopoDS_Shape>& shapes,
                                                      okCount, failCount, outStructureErrors,
                                                      cabName,
                                                      groupPath + "[" + std::to_string(ni) + "]",
-                                                     &doorPanelBox);
+                                                     &doorPanelBox,
+                                                     (IsNonCabinetLabel(cabInfo.label) && outCabinets != NULL)
+                                                         ? &cabInfo.traceSegs : NULL);
                     }
                 }
                 // 编号文字位置 = 本柜体全部几何的包围盒中心（柜体无几何时不可标注）

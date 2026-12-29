@@ -174,6 +174,7 @@ struct CabinetInfo
 {
     std::string label;                 // ParamTable.Label（含 "LT_XianTiao" / "LT_TaiMianZuHe" 的柜体不参与分组）
     std::string name;                  // ParamTable.Name
+    std::string cabinetNumber;         // ParamTable.CabinetNumber（柜体编号，按文件原样保存；数据无该字段时为空）
     bool   hasFrontDir = false;        // 是否解析到 FrontPlnDir
     gp_Dir frontDir;                   // 前置平面法向（按文件 FrontPlnDir 原样保存，导入不做改写；
                                        // 分组依据：方向相同才可能同组）
@@ -187,6 +188,9 @@ struct CabinetInfo
     int    groupID = 0;                // 分组编号：0=未分组，1=A，2=B …（线条恒为 0，不参与编号）
     bool   isLine = false;             // 是否按线条方式处理（Label 含 "LT_XianTiao" 或 "LT_TaiMianZuHe"）
     std::vector<int> lineGroupIDs;     // 线条/台面组合所属分组编号（可同时属于多个组，升序）；其他为空
+    // 台面轮廓（Prism.Outline）/ 脚线轨迹（Sweep 路径）的 3D 段：导入阶段按 JSON 原样提取，
+    // 分组时用它与组总 box 判交（线条 / 台面组合专用，其他 Cabinet 为空）
+    std::vector<SweepPathSeg> traceSegs;
     size_t shapeBegin = 0;             // 本柜体几何在导入结果 shapes 中的起始下标
     size_t shapeEnd = 0;               // 本柜体几何在导入结果 shapes 中的结束下标（不含）
 };

@@ -2,9 +2,6 @@
 #include "Tests.h"
 #include <gp_Vec3f.hxx>
 #include <gp_Vec.hxx>
-#include <BRep_Builder.hxx>
-#include <BRepExtrema_DistShapeShape.hxx>
-#include <TopoDS_Compound.hxx>
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -55,11 +52,11 @@ public:
 
 	static void GroupBoxByLDir(std::vector<JsonWireItem>& vecWriteItems);
 	static void MoveBoxNoCrossed(std::vector<TxtBoxInfo>& vecAllBoxes);
-	// Cabinets 分组：按前置平面对柜体分组，组号写回 CabinetInfo::groupID（0=不参与分组）；
-	// 线条（LT_XianTiao）与台面组合（LT_TaiMianZuHe）在柜体与装饰件分组完成后按实体最短距离
-	// （BRepExtrema_DistShapeShape）与组内柜体求交归属，可属于多个组；二者规则一致。
-	// vecShapes 为导入结果的几何，按 CabinetInfo::shapeBegin / shapeEnd 取各柜体实体；
-	// 几何缺失（shapeBegin == shapeEnd）时该对象回退到包围盒判定。
+	// Cabinets 分组：只按柜体正面（FrontPlnDir + FrontPlnPt）区分方向分组，组号写回
+	// CabinetInfo::groupID（0=不参与分组）；台面组合（LT_TaiMianZuHe）与线条 / 脚线
+	// （LT_XianTiao）最后用导入阶段提取的轮廓线 / 轨迹与各组总 box 在平面（XY）上判交归属，
+	// 可同属多个组；装饰件（LT_ZhuangShiJian 族）按自身包围盒与各组总 box 的相交体积归属。
+	// vecShapes 为导入结果几何，新口径不再做实体求距，参数保留以兼容现有调用方。
 	static void GroupCabinets(std::vector<CabinetInfo>& vecCabinets,
 	                          const std::vector<TopoDS_Shape>& vecShapes);
 	// 侧向柜体收集：组内成员的包围盒在组视图坐标系下求"视图左右各外扩 100、高度取并集、
@@ -104,13 +101,20 @@ inline void CabinetBoxInView(const CabinetInfo& info,
 }
 
 // 立面图相关流程（柜体分组 / 侧向柜体收集 / 立面图导出）中不当作柜体处理的标签：
-// 线条（LT_XianTiao）与台面组合（LT_TaiMianZuHe）规则完全一致——不参与方向分组
+// 线条（LT_XianTiao，脚线）与台面组合（LT_TaiMianZuHe）规则完全一致——不参与方向分组
 // （groupID 恒为 0）、不参与侧向柜体收集；其几何不参与组内 HLR 投影，
 // 立面图中按各自包围盒单独绘制矩形轮廓 + 45° 斜线填充（按 lineGroupIDs 归属到组）。
 inline bool IsNonCabinetLabel(const std::string& label)
 {
 	return label.find("LT_XianTiao") != std::string::npos ||
 	       label.find("LT_TaiMianZuHe") != std::string::npos;
+}
+
+// 装饰件标签（LT_ZhuangShiJian 族：封板 / 装饰板 / 侧夹门等）。装饰件不参与方向分组，
+// 柜体分组完成后按自身包围盒与各组总 box 的相交体积归属（见 CAlgorithm::GroupCabinets）。
+inline bool IsDecorationLabel(const std::string& label)
+{
+	return label.find("LT_ZhuangShiJian") != std::string::npos;
 }
 
 // 组号 -> 显示编号：1->A、2->B … 26->Z、27->AA（超过 26 组时按字母进位）
@@ -188,15 +192,6 @@ inline void CAlgorithm::MoveBoxNoCrossed(std::vector<TxtBoxInfo>& vecAllBoxes) {
 	}
 }
 
-// 两个轴对齐包围盒是否交叉：tol 为容差（三个轴上的间距都不超过 tol 时也认为交叉）
-inline bool BoxCrossedTol(const gp_Pnt& aMin, const gp_Pnt& aMax,
-                          const gp_Pnt& bMin, const gp_Pnt& bMax, double tol)
-{
-	return (aMin.X() - tol <= bMax.X() && aMax.X() + tol >= bMin.X()) &&
-	       (aMin.Y() - tol <= bMax.Y() && aMax.Y() + tol >= bMin.Y()) &&
-	       (aMin.Z() - tol <= bMax.Z() && aMax.Z() + tol >= bMin.Z());
-}
-
 // 两个轴对齐包围盒在水平面（XY）内的最小间距（相交或相接为 0）。
 // 高度方向不参与：同一排里底柜与吊柜高度相差很大，但平面位置相邻，仍应算作同一排。
 inline double BoxGapXY(const gp_Pnt& aMin, const gp_Pnt& aMax,
@@ -211,58 +206,174 @@ inline double BoxGapXY(const gp_Pnt& aMin, const gp_Pnt& aMax,
 	return std::sqrt(dx * dx + dy * dy);
 }
 
-// 两个轴对齐包围盒在三维空间内的最小间距（相交或相接为 0）。
-inline double BoxGap3D(const gp_Pnt& aMin, const gp_Pnt& aMax,
-                       const gp_Pnt& bMin, const gp_Pnt& bMax)
+// 两个轴对齐包围盒的相交体积（b 三轴外扩 tol；不相交为 0）。装饰件归属按该体积取最大者。
+inline double BoxOverlapVolume(const gp_Pnt& aMin, const gp_Pnt& aMax,
+                               const gp_Pnt& bMin, const gp_Pnt& bMax, double tol)
 {
-	double dx = 0.0, dy = 0.0, dz = 0.0;
-	if (aMin.X() - bMax.X() > dx) dx = aMin.X() - bMax.X();
-	if (bMin.X() - aMax.X() > dx) dx = bMin.X() - aMax.X();
-	if (aMin.Y() - bMax.Y() > dy) dy = aMin.Y() - bMax.Y();
-	if (bMin.Y() - aMax.Y() > dy) dy = bMin.Y() - aMax.Y();
-	if (aMin.Z() - bMax.Z() > dz) dz = aMin.Z() - bMax.Z();
-	if (bMin.Z() - aMax.Z() > dz) dz = bMin.Z() - aMax.Z();
-	return std::sqrt(dx * dx + dy * dy + dz * dz);
-}
-
-// 把 [begin, end) 区间的几何合成一个复合体，作为"一个柜体 / 一个线条模型的实体"参与判交。
-// 空形状跳过；区间内没有有效几何时返回空形状，调用方据此回退包围盒判定。
-inline TopoDS_Shape MakeShapeCompound(const std::vector<TopoDS_Shape>& vecShapes,
-                                      size_t begin, size_t end)
-{
-	if (begin >= end || begin >= vecShapes.size())
-		return TopoDS_Shape();
-	if (end > vecShapes.size())
-		end = vecShapes.size();
-
-	TopoDS_Compound comp;
-	BRep_Builder builder;
-	builder.MakeCompound(comp);
-	size_t added = 0;
-	for (size_t i = begin; i < end; ++i)
+	const double aLo[3] = { aMin.X(), aMin.Y(), aMin.Z() };
+	const double aHi[3] = { aMax.X(), aMax.Y(), aMax.Z() };
+	const double bLo[3] = { bMin.X() - tol, bMin.Y() - tol, bMin.Z() - tol };
+	const double bHi[3] = { bMax.X() + tol, bMax.Y() + tol, bMax.Z() + tol };
+	double volume = 1.0;
+	for (int k = 0; k < 3; ++k)
 	{
-		if (vecShapes[i].IsNull())
-			continue;
-		builder.Add(comp, vecShapes[i]);
-		++added;
+		const double lo = (aLo[k] > bLo[k]) ? aLo[k] : bLo[k];
+		const double hi = (aHi[k] < bHi[k]) ? aHi[k] : bHi[k];
+		if (hi <= lo)
+			return 0.0;
+		volume *= (hi - lo);
 	}
-	if (added == 0)
-		return TopoDS_Shape();
-	return comp;
+	return volume;
 }
 
-// 两个实体之间的最短距离（体积相交 / 贴合时为 0）。几何缺失或计算失败返回 false，
-// 调用方据此回退到包围盒判定。
-inline bool ShapeDistance(const TopoDS_Shape& a, const TopoDS_Shape& b, double& dist)
+// 2D 线段与轴对齐矩形（X/Y 各外扩 tol 后）是否相交：线段任一部分落在矩形内即算相交。
+// 用参数区间（slab）法求解，两个轴上的可行参数区间有交集即相交。
+inline bool SegmentCrossesRectXY(const gp_Pnt2d& a, const gp_Pnt2d& b,
+                                 double loX, double hiX, double loY, double hiY)
 {
-	if (a.IsNull() || b.IsNull())
-		return false;
-	BRepExtrema_DistShapeShape dss(a, b);
-	dss.Perform();
-	if (!dss.IsDone() || dss.NbSolution() <= 0)
-		return false;
-	dist = dss.Value();
+	const double p0[2] = { a.X(), a.Y() };
+	const double p1[2] = { b.X(), b.Y() };
+	const double lo[2] = { loX, loY };
+	const double hi[2] = { hiX, hiY };
+	double t0 = 0.0, t1 = 1.0;
+	for (int k = 0; k < 2; ++k)
+	{
+		const double d = p1[k] - p0[k];
+		if (fabs(d) < 1.0e-12)   // 该轴上退化为常数：不在区间内则整段都在矩形外
+		{
+			if (p0[k] < lo[k] || p0[k] > hi[k])
+				return false;
+			continue;
+		}
+		double ta = (lo[k] - p0[k]) / d;
+		double tb = (hi[k] - p0[k]) / d;
+		if (ta > tb)
+		{
+			const double t = ta;
+			ta = tb;
+			tb = t;
+		}
+		if (ta > t0) t0 = ta;
+		if (tb < t1) t1 = tb;
+		if (t0 > t1)
+			return false;
+	}
 	return true;
+}
+
+// 点是否在 XY 折线围成的区域内（射线法，奇偶规则）；折线点数 < 3 时视为不在内部
+inline bool PointInPolygonXY(const gp_Pnt2d& p, const std::vector<gp_Pnt2d>& poly)
+{
+	if (poly.size() < 3)
+		return false;
+	bool inside = false;
+	for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++)
+	{
+		const double yi = poly[i].Y();
+		const double yj = poly[j].Y();
+		if ((yi > p.Y()) != (yj > p.Y()) &&
+		    p.X() < (poly[j].X() - poly[i].X()) * (p.Y() - yi) / (yj - yi) + poly[i].X())
+			inside = !inside;
+	}
+	return inside;
+}
+
+// 台面轮廓线 / 脚线轨迹（CabinetInfo::traceSegs）与组总 box 在平面（XY）上是否交叉：
+// 组总 box 的 X/Y 范围各外扩 tol，Z 轴不参与——台面在柜顶、脚线在柜底，与柜体在高度上
+// 并不同高，按三维判交会全部漏判。
+// filled=true 表示轮廓按围成的填充区域判定（台面轮廓线：轮廓穿矩形、轮廓顶点在矩形内、
+// 矩形角点在轮廓内都算交叉）；filled=false 表示按折线判定（脚线轨迹）。
+// 圆弧按角度离散成折线；轮廓 / 轨迹数据缺失（导入未提取到）时回退到模型自身包围盒
+// 与组总 box 的平面范围判交。
+inline bool TraceCrossesBoxXY(const std::vector<SweepPathSeg>& traceSegs,
+                              bool filled,
+                              const gp_Pnt& selfMin, const gp_Pnt& selfMax,
+                              const gp_Pnt& gMin, const gp_Pnt& gMax, double tol)
+{
+	const double loX = gMin.X() - tol;
+	const double hiX = gMax.X() + tol;
+	const double loY = gMin.Y() - tol;
+	const double hiY = gMax.Y() + tol;
+
+	if (traceSegs.empty())
+	{
+		// 回退：两个包围盒的平面范围是否重叠（不看 Z）
+		return selfMin.X() <= hiX && selfMax.X() >= loX &&
+		       selfMin.Y() <= hiY && selfMax.Y() >= loY;
+	}
+
+	// 离散成 XY 折线：直线段取端点，圆弧按 5° 步长取样
+	std::vector<gp_Pnt2d> pts;
+	pts.reserve(traceSegs.size() * 4);
+	for (size_t s = 0; s < traceSegs.size(); ++s)
+	{
+		const SweepPathSeg& seg = traceSegs[s];
+		pts.push_back(gp_Pnt2d(seg.start.X(), seg.start.Y()));
+		if (seg.isArc)
+		{
+			const gp_Vec radial(seg.arcCenter, seg.start);
+			const double radius = seg.arcRadius;
+			if (radial.Magnitude() >= 1.0e-9 && radius > 1.0e-9)
+			{
+				const gp_Vec u = radial.Normalized();
+				const gp_Vec w = gp_Vec(seg.arcAxis).Crossed(u);
+				const gp_Vec toEnd(seg.arcCenter, seg.end);
+				double angle = atan2(toEnd.Dot(w), toEnd.Dot(u));
+				// 起终点重合视为整圆；其余按有向夹角（-π, π] 的短弧离散
+				if (fabs(angle) < 1.0e-9 && seg.start.Distance(seg.end) < 1.0e-9)
+					angle = 2.0 * 3.14159265358979323846;
+				const double stepAngle = 3.14159265358979323846 / 36.0;   // 5°
+				int steps = static_cast<int>(fabs(angle) / stepAngle) + 1;
+				if (steps < 2) steps = 2;
+				if (steps > 72) steps = 72;
+				for (int k = 1; k <= steps; ++k)
+				{
+					const double a = angle * static_cast<double>(k) / static_cast<double>(steps);
+					const gp_Pnt p = seg.arcCenter.Translated(gp_Vec(
+						(u * (radius * cos(a))) + (w * (radius * sin(a)))));
+					pts.push_back(gp_Pnt2d(p.X(), p.Y()));
+				}
+				continue;
+			}
+		}
+		pts.push_back(gp_Pnt2d(seg.end.X(), seg.end.Y()));
+	}
+	if (pts.empty())
+		return false;
+
+	// 1) 折线穿矩形 / 折线顶点落在矩形内
+	for (size_t i = 0; i + 1 < pts.size(); ++i)
+	{
+		if (SegmentCrossesRectXY(pts[i], pts[i + 1], loX, hiX, loY, hiY))
+			return true;
+	}
+	for (size_t i = 0; i < pts.size(); ++i)
+	{
+		if (pts[i].X() >= loX && pts[i].X() <= hiX &&
+		    pts[i].Y() >= loY && pts[i].Y() <= hiY)
+			return true;
+	}
+	if (!filled)
+		return false;
+
+	// 2) 填充区域：轮廓闭合后包住矩形（矩形角点在轮廓内）也算交叉。
+	// 台面轮廓比柜体大一圈（外挑），轮廓线本身不穿柜体 box，会整个包住它。
+	// 首末点不重合时补一条闭合边，保证围成的区域是一个环。
+	std::vector<gp_Pnt2d> ring = pts;
+	if (ring.front().Distance(ring.back()) > 1.0e-9)
+	{
+		if (SegmentCrossesRectXY(ring.back(), ring.front(), loX, hiX, loY, hiY))
+			return true;
+		ring.push_back(ring.front());
+	}
+	const gp_Pnt2d corners[4] = { gp_Pnt2d(loX, loY), gp_Pnt2d(hiX, loY),
+	                              gp_Pnt2d(hiX, hiY), gp_Pnt2d(loX, hiY) };
+	for (int c = 0; c < 4; ++c)
+	{
+		if (PointInPolygonXY(corners[c], ring))
+			return true;
+	}
+	return false;
 }
 
 // 并查集：查找根（带路径压缩）
@@ -277,40 +388,37 @@ inline size_t FindRoot(std::vector<size_t>& parent, size_t i)
 }
 
 // Cabinets 分组。规则：
-//   1) Label 含 "LT_XianTiao"（线条）或 "LT_TaiMianZuHe"（台面组合）的不当作柜体，
-//      不参与方向分组（groupID 保持 0，不显示编号），两者规则一致，
-//      在柜体与装饰件分组完成后按实体求交归属（见 6）；
-//   2) Label 含 "LT_ZhuangSJ_CeJiaMen" 的侧夹门不参与方向分组，分组结束后按包围盒交叉补入（见 4）；
-//   3) FrontPlnDir 方向相同（夹角在容差内）的 Cabinet 才可能同组，
-//      缺少 FrontPlnDir / FrontPlnPt 的柜体无法判定方向与位置，同样不参与分组；
-//   4) 同向柜体按 FrontPlnPt 在 FrontPlnDir 上的投影排序；两个柜体算"同排"需要同时满足
-//      前平面投影差 ≤ 300 与包围盒平面间距（XY）≤ 300，同排关系取连通分量即为一个组
-//      （前平面点对得上、实体却相距很远的柜体不会被并进别的排）；
-//   5) 侧夹门与组内任一柜体的包围盒交叉（容差 10）则并入该组（组号小的优先），
-//      与任何组都不交叉时单独生成一个新组；
-//   6) 线条 / 台面组合归属：组总 box（组内全部柜体包围盒的并集）沿世界 -Z 向下延伸 100
-//      作为粗筛，再用实体最短距离判交（BRepExtrema_DistShapeShape）：与组内任一柜体实体的
-//      距离 ≤ 100 才归入该组。L 型台面 / 脚线的包围盒会伸进别的组的凹口，按包围盒会假相交，
-//      按实际体积并不相交，故必须做实体判定。同一模型可同时归入多个组，故记入
-//      CabinetInfo::lineGroupIDs，groupID 仍为 0（编号显示忽略线条与台面组合）。
+//   1) 只按柜体正面区分方向：FrontPlnDir 方向相同（夹角在容差内）且 FrontPlnPt 在
+//      该方向上的投影差 ≤ 300 的柜体才归入同一组，不再附加包围盒相邻校验；
+//      缺少 FrontPlnDir / FrontPlnPt 的柜体无法判定方向与位置，不参与分组；
+//   2) Label 含 "LT_XianTiao"（线条 / 脚线）或 "LT_TaiMianZuHe"（台面组合）的不当作柜体，
+//      不参与方向分组（groupID 保持 0，不显示编号），柜体分组完成后按
+//      "台面轮廓线（Prism.Outline）/ 脚线轨迹（Sweep 路径）与组总 box 在平面上是否交叉"
+//      归属：台面轮廓按围成的填充区域、脚线轨迹按折线，与组总 box 的 X/Y 范围各外扩 10 判交，
+//      Z 轴不参与（台面在柜顶、脚线在柜底）；
+//      同一模型可同时归入多个组，记入 CabinetInfo::lineGroupIDs；
+//   3) 装饰件（IsDecorationLabel，LT_ZhuangShiJian 族，含侧夹门 LT_ZhuangSJ_CeJiaMen）
+//      不参与方向分组，柜体分组完成后按自身包围盒与各组总 box 的相交体积归属：
+//      取相交体积最大的组，并列取组号小的；与任何组都不相交时保持 groupID = 0（不单独成组）；
+//   4) 组总 box = 同组柜体（不含线条 / 台面 / 装饰件）包围盒的并集；
+//      装饰件按三轴外扩 10（boxTol）求相交体积，台面 / 脚线按 X/Y 各外扩 10 求平面交叉；
+//   5) 同向柜体内用并查集求连通分量，一个分量即一个组（不依赖排序次序：同一投影值上
+//      先后顺序任意的柜体不会被误拆成新组）。
 // 组号从 1 开始连续编号（显示为 A、B、C …）：先按方向类出现次序，再按投影值由小到大。
-// 入参为导入阶段已保存的 Cabinet 数据与几何，算法本身不读取任何文件。
+// 入参为导入阶段已保存的 Cabinet 数据（含轮廓 / 轨迹段）；vecShapes 不再参与判定，
+// 参数保留以兼容现有调用方。
 inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets,
-                                      const std::vector<TopoDS_Shape>& vecShapes) {
+                                      const std::vector<TopoDS_Shape>& /*vecShapes*/) {
 
-	const double angTol   = 1.0e-6;   // 方向比较的角度容差（弧度）
-	const double maxDist  = 300.0;    // 同向柜体沿 FrontPlnDir 相邻投影的最大间距，超过即不同组
-	const double boxGapMax = 300.0;   // 同组柜体包围盒之间允许的最大间距（相邻校验）
-	const double boxTol   = 10.0;     // 侧夹门与组内柜体包围盒的交叉容差
-	const double lineDown = 100.0;    // 线条/台面组合归属判定：组总 box 向下（世界 -Z）的延伸量
-	const char*  doorTag  = "LT_ZhuangSJ_CeJiaMen";
-	const char*  decoLabel = "LT_ZhuangShiJian";   // 装饰件（封板 / 装饰板 / 侧夹门等）标签前缀
+	const double angTol  = 1.0e-6;   // 方向比较的角度容差（弧度）
+	const double maxDist = 300.0;    // 同向柜体沿 FrontPlnDir 相邻投影的最大间距，超过即不同组
+	const double boxTol  = 10.0;     // 与组总 box 判交的容差（装饰件三轴 / 台面脚线平面 X/Y）
 
-	// 阶段一：区分"线条/台面组合""侧夹门""参与方向分组"三类柜体
-	std::vector<size_t> candidates;   // 参与方向分组
-	std::vector<size_t> sideDoors;    // 侧夹门，阶段二按包围盒交叉补入
+	// 阶段一：区分"线条 / 台面组合""装饰件""参与方向分组的柜体"三类
+	std::vector<size_t> candidates;    // 参与方向分组
+	std::vector<size_t> decorations;   // 装饰件，阶段三按包围盒与组总 box 相交归属
 	candidates.reserve(vecCabinets.size());
-	sideDoors.reserve(vecCabinets.size());
+	decorations.reserve(vecCabinets.size());
 	for (size_t i = 0; i < vecCabinets.size(); ++i)
 	{
 		CabinetInfo& info = vecCabinets[i];
@@ -319,9 +427,9 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets,
 		info.lineGroupIDs.clear();
 		if (info.isLine)
 			continue;
-		if (info.label.find(doorTag) != std::string::npos)
+		if (IsDecorationLabel(info.label))
 		{
-			sideDoors.push_back(i);
+			decorations.push_back(i);
 			continue;
 		}
 		if (!info.hasFrontDir || !info.hasFrontPt)
@@ -349,7 +457,7 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets,
 		vecClasses[k].push_back(idx);
 	}
 
-	// 类内分组：两个柜体"同排"当且仅当 前平面投影差 ≤ maxDist 且 平面包围盒间距 ≤ boxGapMax；
+	// 类内分组：两个柜体"同排"当且仅当 前平面投影差 ≤ maxDist（只看正面，不加包围盒校验）；
 	// 用并查集求连通分量，一个分量即一个组。这样不依赖排序次序：同一投影值上先后顺序
 	// 任意的柜体（例如底柜/吊柜投影值相同）不会因为"先来的成员不在旁边"而被误拆成新组。
 	// 组号按分量内最小投影值、最小下标排序后依次分配，保持沿排方向从小到大编号。
@@ -376,16 +484,6 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets,
 			for (size_t j = i + 1; j < n; ++j)
 			{
 				if (fabs(vecOrdered[i].first - vecOrdered[j].first) > maxDist)
-					continue;
-				const CabinetInfo& a = vecCabinets[vecOrdered[i].second];
-				const CabinetInfo& b = vecCabinets[vecOrdered[j].second];
-				// 装饰件（封板 / 装饰板等）是贴在排面上的薄板，"同排"只按前平面距离判断：
-				// 它们的包围盒只是一条窄条，参与实体相邻校验会把同一墙面上的贴板拆成多个组，
-				// 多出只含装饰件的图幅
-				const bool aDeco = a.label.find(decoLabel) != std::string::npos;
-				const bool bDeco = b.label.find(decoLabel) != std::string::npos;
-				if (a.hasBox && b.hasBox && !aDeco && !bDeco &&
-				    BoxGapXY(a.boxMin, a.boxMax, b.boxMin, b.boxMax) > boxGapMax)
 					continue;
 				const size_t ra = FindRoot(parent, i);
 				const size_t rb = FindRoot(parent, j);
@@ -445,65 +543,8 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets,
 		}
 	}
 
-	// 阶段二：侧夹门按包围盒交叉补入已有的组；与任何组都不交叉时单独成组。
-	// 优先补入"含实际柜体"的组：装饰板（正面装饰板等）单独成组时，侧夹门跟着装饰板走会把
-	// 该装饰组撑成一个看着像整排的组，并让线条 / 台面也误挂到该组上。
-	std::vector<bool> vecGroupHasCabinet(nextGroupID + 1, false);
-	for (size_t i = 0; i < vecCabinets.size(); ++i)
-	{
-		const CabinetInfo& cab = vecCabinets[i];
-		if (cab.groupID > 0 && cab.groupID < static_cast<int>(vecGroupHasCabinet.size()) &&
-		    cab.label.find(decoLabel) == std::string::npos)
-			vecGroupHasCabinet[cab.groupID] = true;
-	}
-	for (size_t s = 0; s < sideDoors.size(); ++s)
-	{
-		const size_t doorIdx = sideDoors[s];
-		const CabinetInfo& door = vecCabinets[doorIdx];
-
-		// 按组号从小到大查找第一个与组内任一柜体包围盒交叉的组（第一轮只找含实际柜体的组）
-		int matched = 0;
-		for (int pass = 0; pass < 2 && matched == 0 && door.hasBox; ++pass)
-		{
-			for (int g = 1; g < nextGroupID && matched == 0; ++g)
-			{
-				// 组号可能因前面的侧夹门单独成组而超过 vecGroupHasCabinet 的范围，
-				// 第一轮只认"含实际柜体"的组，越界组号一律按不含柜体处理
-				if (pass == 0 && (g >= static_cast<int>(vecGroupHasCabinet.size()) ||
-				                  !vecGroupHasCabinet[g]))
-					continue;
-				for (size_t i = 0; i < vecCabinets.size(); ++i)
-				{
-					const CabinetInfo& member = vecCabinets[i];
-					if (member.groupID != g || !member.hasBox)
-						continue;
-					if (BoxCrossedTol(door.boxMin, door.boxMax, member.boxMin, member.boxMax, boxTol))
-					{
-						matched = g;
-						break;
-					}
-				}
-			}
-		}
-		// 找不到可归属的组：单独生成一个新组。
-		// 组号增长后同步扩容标志数组，保证新组号始终落在数组范围内
-		// （数组最初按阶段一结束时的组数一次性分配，扩容前新组号会越界）。
-		if (matched == 0)
-		{
-			matched = nextGroupID++;
-			if (static_cast<int>(vecGroupHasCabinet.size()) <= matched)
-				vecGroupHasCabinet.resize(matched + 1, false);
-		}
-		vecCabinets[doorIdx].groupID = matched;
-	}
-
-	// 阶段三：线条 / 台面组合归属。柜体与装饰件分组完成后，逐组求组总 box（组内全部柜体
-	// 包围盒的并集），沿世界 -Z 向下延伸 100 后与线条/台面组合包围盒做粗筛；
-	// 粗筛通过后再按实体求交：与组内任一柜体实体的最短距离 ≤ 100 即归入该组。
-	// 台面 / 脚线常是 L 型，其包围盒会伸进别的组的凹口（按包围盒假相交），按实际体积并不相交，
-	// 所以归属必须由实体判定给出，包围盒只用来提前排除明显无关的组。
-	// 同一模型可同时属于多个组，记录在 lineGroupIDs 中；线条/台面组合的 groupID 保持 0，
-	// 因此编号显示（及按 groupID 取组内几何的功能）都不会把它们算进去。
+	// 阶段二：组总 box = 同组柜体包围盒的并集。此时线条 / 台面组合与装饰件的 groupID 仍为 0，
+	// 因此组总 box 天然只统计柜体（符合"同一组柜体的最大包围盒"口径）。
 	const int groupCount = nextGroupID - 1;
 	if (groupCount <= 0)
 		return;
@@ -533,58 +574,51 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets,
 		if (cab.boxMax.Z() > mx.Z()) mx.SetZ(cab.boxMax.Z());
 	}
 
-	// 各柜体（含线条 / 台面组合）的实体：按 shapeBegin / shapeEnd 从导入几何合成复合体。
-	// 同一模型会同时用作"柜体侧"和"线条侧"，故一次性建好复用；无几何的保持空形状。
-	std::vector<TopoDS_Shape> vecCabinetSolid(vecCabinets.size());
-	for (size_t i = 0; i < vecCabinets.size(); ++i)
+	// 阶段三：装饰件归属。逐组与组总 box 求自身包围盒的相交体积，取体积最大的组；
+	// 严格大于才替换，故并列时保留组号小的。与任何组都不相交（体积为 0）时保持 groupID = 0。
+	for (size_t d = 0; d < decorations.size(); ++d)
 	{
-		const CabinetInfo& cab = vecCabinets[i];
-		vecCabinetSolid[i] = MakeShapeCompound(vecShapes, cab.shapeBegin, cab.shapeEnd);
+		const size_t idx = decorations[d];
+		const CabinetInfo& deco = vecCabinets[idx];
+		if (!deco.hasBox)
+			continue;
+		double bestVolume = 0.0;
+		int bestGroup = 0;
+		for (int g = 1; g <= groupCount; ++g)
+		{
+			if (!vecHasGroupBox[g])
+				continue;
+			const double volume = BoxOverlapVolume(deco.boxMin, deco.boxMax,
+			                                       vecGroupMin[g], vecGroupMax[g], boxTol);
+			if (volume > bestVolume)
+			{
+				bestVolume = volume;
+				bestGroup = g;
+			}
+		}
+		vecCabinets[idx].groupID = bestGroup;
 	}
 
+	// 阶段四：线条 / 台面组合归属。用导入阶段提取的台面轮廓线（Prism.Outline）/
+	// 脚线轨迹（Sweep 路径）与各组总 box 在平面（XY）上判交：交叉即归入该组，
+	// 同一模型可同时属于多个组，记录在 lineGroupIDs 中；groupID 保持 0，因此编号显示
+	// （及按 groupID 取组内几何的功能）都不会把它们算进去。台面轮廓按围成的填充区域判定
+	// （轮廓外挑包住柜体 box 也算），脚线轨迹按折线判定；Z 轴不参与（台面在柜顶、
+	// 脚线在柜底）。轮廓 / 轨迹缺失时 TraceCrossesBoxXY 内部回退到自身包围盒平面判交。
 	for (size_t i = 0; i < vecCabinets.size(); ++i)
 	{
 		CabinetInfo& line = vecCabinets[i];
 		if (!line.isLine || !line.hasBox)
 			continue;
-		const TopoDS_Shape& lineSolid = vecCabinetSolid[i];
+		const bool filled = line.label.find("LT_TaiMianZuHe") != std::string::npos;
 		for (int g = 1; g <= groupCount; ++g)
 		{
 			if (!vecHasGroupBox[g])
 				continue;
-			// 组总 box 向下延伸 100：只降低 Z 向最小角点
-			const gp_Pnt gMin(vecGroupMin[g].X(), vecGroupMin[g].Y(), vecGroupMin[g].Z() - lineDown);
-			if (!BoxCrossedTol(line.boxMin, line.boxMax, gMin, vecGroupMax[g], 0.0))
+			if (!TraceCrossesBoxXY(line.traceSegs, filled, line.boxMin, line.boxMax,
+			                       vecGroupMin[g], vecGroupMax[g], boxTol))
 				continue;
-
-			// 实体判定：与组内任一柜体的最短距离 ≤ lineDown（容差，容忍脚线与柜体底面之间的缝隙）。
-			// 线条或组内柜体缺少几何时无法求实体距离，回退到上面包围盒相交的结果（assign = true）。
-			bool assign = true;
-			if (!lineSolid.IsNull())
-			{
-				bool hasMemberSolid = false;
-				bool hit = false;
-				for (size_t m = 0; m < vecCabinets.size() && !hit; ++m)
-				{
-					const CabinetInfo& member = vecCabinets[m];
-					if (member.groupID != g || !member.hasBox)
-						continue;
-					const TopoDS_Shape& memberSolid = vecCabinetSolid[m];
-					if (memberSolid.IsNull())
-						continue;
-					hasMemberSolid = true;
-					// 包围盒三维间距已超过容差时实体距离不可能更近，省掉一次实体求距
-					if (BoxGap3D(line.boxMin, line.boxMax, member.boxMin, member.boxMax) > lineDown)
-						continue;
-					double dist = 0.0;
-					if (ShapeDistance(lineSolid, memberSolid, dist) && dist <= lineDown)
-						hit = true;
-				}
-				if (hasMemberSolid)
-					assign = hit;
-			}
-			if (assign)
-				line.lineGroupIDs.push_back(g);
+			line.lineGroupIDs.push_back(g);
 		}
 	}
 }
