@@ -467,7 +467,10 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets,
 		{
 			for (int g = 1; g < nextGroupID && matched == 0; ++g)
 			{
-				if (pass == 0 && !vecGroupHasCabinet[g])
+				// 组号可能因前面的侧夹门单独成组而超过 vecGroupHasCabinet 的范围，
+				// 第一轮只认"含实际柜体"的组，越界组号一律按不含柜体处理
+				if (pass == 0 && (g >= static_cast<int>(vecGroupHasCabinet.size()) ||
+				                  !vecGroupHasCabinet[g]))
 					continue;
 				for (size_t i = 0; i < vecCabinets.size(); ++i)
 				{
@@ -482,9 +485,15 @@ inline void CAlgorithm::GroupCabinets(std::vector<CabinetInfo>& vecCabinets,
 				}
 			}
 		}
-		// 找不到可归属的组：单独生成一个新组
+		// 找不到可归属的组：单独生成一个新组。
+		// 组号增长后同步扩容标志数组，保证新组号始终落在数组范围内
+		// （数组最初按阶段一结束时的组数一次性分配，扩容前新组号会越界）。
 		if (matched == 0)
+		{
 			matched = nextGroupID++;
+			if (static_cast<int>(vecGroupHasCabinet.size()) <= matched)
+				vecGroupHasCabinet.resize(matched + 1, false);
+		}
 		vecCabinets[doorIdx].groupID = matched;
 	}
 
