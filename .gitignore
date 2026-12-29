@@ -41,6 +41,7 @@ x86/
 run_log.txt
 run_log_prev.txt
 *.dxf
+test/*.pdf
 
 # ============================================================
 # 本地运行日志 / Runtime logs
