@@ -620,8 +620,8 @@ inline void CAlgorithm::CollectSideCabinets(const std::vector<CabinetInfo>& vecC
 	if (xVec.Magnitude() < 1.0e-9)
 		return;
 	const gp_Dir viewX(xVec);
-	// 组正方向 = 正面外法向、指向观察者。projDir 是 HLR 投影方向（Z 轴指向观察者，
-	// 即相机一侧），导入阶段已把 FrontPlnDir 归一化为同一语义，故两者同向。
+	// 组正方向 = 组内多数柜体的 FrontPlnDir（按文件内容原样使用，导入不改写）。
+	// projDir 是 HLR 投影方向（Z 轴指向观察者，即相机一侧），故两者同向。
 	const gp_Dir groupDir = projDir;
 
 	// 组总 box：三轴都取成员包围盒并集（仅含有包围盒的组内柜体；

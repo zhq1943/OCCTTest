@@ -175,7 +175,7 @@ struct CabinetInfo
     std::string label;                 // ParamTable.Label（含 "LT_XianTiao" / "LT_TaiMianZuHe" 的柜体不参与分组）
     std::string name;                  // ParamTable.Name
     bool   hasFrontDir = false;        // 是否解析到 FrontPlnDir
-    gp_Dir frontDir;                   // 前置平面法向（导入时已归一化为"正面外法向、指向观察者"；
+    gp_Dir frontDir;                   // 前置平面法向（按文件 FrontPlnDir 原样保存，导入不做改写；
                                        // 分组依据：方向相同才可能同组）
     bool   hasFrontPt = false;         // 是否解析到 FrontPlnPt
     gp_Pnt frontPt;                    // 前置平面上一点（沿 frontDir 的间距决定是否同组）
@@ -318,8 +318,8 @@ int ExportAxonometricDrawing(const std::vector<TopoDS_Shape>& shapes,
                              const char* title = NULL);
 
 // 立面图通用导出：按 cabinets 中已写入的 groupID 逐组生成正视图。
-//   - 观察方向：组正方向 = 正面外法向（导入时已归一化，指向观察者），由组内参与方向判定的
-//     柜体投票取多数；相机位于该方向一侧（projDir = +正方向），
+//   - 观察方向：组正方向 = 组内柜体的 FrontPlnDir（按文件内容原样使用，导入不改写），
+//     由组内参与方向判定的柜体投票取多数；相机位于该方向一侧（projDir = +正方向），
 //     屏幕上方向取世界 +Z（视线平行 Z 轴时回退世界 +X）。
 //   - 投影范围：仅该组柜体自身的几何（shapeBegin/shapeEnd 区间），HLR 消隐，
 //     输出范围即该组投影包围盒；Ground / FaceInfo / 未分组柜体不参与。
